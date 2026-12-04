@@ -3,6 +3,7 @@ package feature_test
 import (
 	"net/http"
 	"testing"
+	"time"
 
 	"go.laravel.com/broadcast"
 	"go.laravel.com/broadcasttest"
@@ -267,6 +268,134 @@ func TestReplyRemainsReadableWhenOriginalMessageIsDeleted(t *testing.T) {
 		AssertJSONPath("data.0.content", "Reply survives deletion").
 		AssertJSONPath("data.0.reply_to_message_id", nil).
 		AssertJSONPath("data.0.reply_to", nil)
+}
+
+func TestSenderCanEditOwnMessagePreservingReplyAndTimestamps(t *testing.T) {
+	client := tests.New(t)
+	broadcasts := broadcasttest.New(client)
+	first := client.Create(factories.User)
+	second := client.Create(factories.User)
+	conversation := createConversationForTest(t, client, first, second)
+
+	original := createMessageForTest(t, client, conversation, first, "Original prompt")
+	reply := models.Message{
+		ConversationID:   conversation.ID,
+		SenderID:         second.ID,
+		ReplyToMessageID: &original.ID,
+		Content:          "Initial reply",
+	}
+	if err := model.Create(client.Context(), &reply); err != nil {
+		t.Fatal(err)
+	}
+
+	client.Travel(5 * time.Minute)
+
+	client.ActingAs(&second).
+		PatchJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(reply.ID), map[string]any{
+			"content": "  Edited reply  ",
+		}).
+		AssertOK().
+		AssertJSONPath("id", reply.ID).
+		AssertJSONPath("content", "Edited reply").
+		AssertJSONPath("reply_to_message_id", original.ID).
+		AssertJSONPath("reply_to.id", original.ID).
+		AssertJSONPath("reply_to.content", "Original prompt")
+
+	updated, err := model.Find[models.Message](client.Context(), reply.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Content != "Edited reply" {
+		t.Fatalf("expected updated content %q, got %q", "Edited reply", updated.Content)
+	}
+	if updated.EditedAt == nil {
+		t.Fatal("expected edited_at to be populated")
+	}
+	if !updated.CreatedAt.Equal(reply.CreatedAt) {
+		t.Fatalf("expected created_at to be preserved (%v vs %v)", reply.CreatedAt, updated.CreatedAt)
+	}
+	if updated.ReplyToMessageID == nil || *updated.ReplyToMessageID != original.ID {
+		t.Fatalf("expected reply_to_message_id to remain %d", original.ID)
+	}
+
+	broadcasts.AssertBroadcastedTimes[events.MessageUpdated](1)
+	broadcasts.AssertBroadcasted(func(event events.MessageUpdated, b broadcasttest.Broadcast) bool {
+		return event.ID == reply.ID &&
+			event.ConversationID == conversation.ID &&
+			event.Content == "Edited reply" &&
+			event.EditedAt != nil &&
+			event.ReplyToMessageID != nil &&
+			*event.ReplyToMessageID == original.ID &&
+			event.ReplyTo != nil &&
+			event.ReplyTo.ID == original.ID &&
+			len(b.Channels) == 1 &&
+			b.Channels[0] == broadcast.Private("conversations."+formatID(conversation.ID))
+	})
+
+	client.ActingAs(&first).
+		GetJSON("/api/conversations/"+formatID(conversation.ID)+"/messages").
+		AssertOK().
+		AssertJSONPath("data.0.edited_at", nil).
+		AssertJSONPath("data.1.content", "Edited reply").
+		AssertJSONPath("data.1.reply_to_message_id", original.ID)
+}
+
+func TestOtherParticipantCannotEditAnotherUsersMessage(t *testing.T) {
+	client := tests.New(t)
+	broadcasts := broadcasttest.New(client)
+	first := client.Create(factories.User)
+	second := client.Create(factories.User)
+	conversation := createConversationForTest(t, client, first, second)
+	message := createMessageForTest(t, client, conversation, first, "Only mine")
+
+	client.ActingAs(&second).
+		PatchJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(message.ID), map[string]any{
+			"content": "Tampered",
+		}).
+		AssertForbidden()
+
+	reloaded, err := model.Find[models.Message](client.Context(), message.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Content != "Only mine" || reloaded.EditedAt != nil {
+		t.Fatalf("expected message to remain unchanged, got %q (edited_at=%v)", reloaded.Content, reloaded.EditedAt)
+	}
+	broadcasts.AssertNotBroadcasted[events.MessageUpdated]()
+}
+
+func TestMessageEditRejectsNonParticipantsCrossConversationAndInvalidInput(t *testing.T) {
+	client := tests.New(t)
+	first := client.Create(factories.User)
+	second := client.Create(factories.User)
+	outside := client.Create(factories.User)
+	conversation := createConversationForTest(t, client, first, second)
+	otherConversation := createConversationForTest(t, client, first, outside)
+	message := createMessageForTest(t, client, conversation, first, "Initial")
+	otherMessage := createMessageForTest(t, client, otherConversation, first, "Other chat")
+
+	client.PatchJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(message.ID), map[string]any{
+		"content": "No auth",
+	}).AssertUnauthorized()
+
+	client.ActingAs(&outside).
+		PatchJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(message.ID), map[string]any{
+			"content": "Not a member",
+		}).
+		AssertStatus(http.StatusNotFound)
+
+	client.ActingAs(&first).
+		PatchJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(otherMessage.ID), map[string]any{
+			"content": "Wrong conversation",
+		}).
+		AssertStatus(http.StatusNotFound)
+
+	client.ActingAs(&first).
+		PatchJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(message.ID), map[string]any{
+			"content": "   ",
+		}).
+		AssertStatus(http.StatusUnprocessableEntity).
+		AssertJSONPath("errors.content", []any{"The content field is required."})
 }
 
 func createConversationForTest(t *testing.T, client *laraveltest.Client, first, second models.User) models.Conversation {

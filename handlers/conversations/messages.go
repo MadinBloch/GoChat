@@ -6,7 +6,9 @@ import (
 	"strings"
 	"time"
 
+	"go.laravel.com/auth"
 	"go.laravel.com/broadcast"
+	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/event"
 	"go.laravel.com/model"
@@ -32,6 +34,16 @@ func (f *NewMessage) Rules() validation.Rules {
 	)
 }
 
+type UpdateMessage struct {
+	Content string `json:"content"`
+}
+
+func (f *UpdateMessage) Rules() validation.Rules {
+	return validation.For(f,
+		rule.Field(&f.Content, rule.Required, rule.Max(10000)),
+	)
+}
+
 type ReplyMessageResponse struct {
 	ID        int64               `json:"id"`
 	Content   string              `json:"content"`
@@ -47,6 +59,7 @@ type MessageResponse struct {
 	ReplyTo          *ReplyMessageResponse `json:"reply_to"`
 	DeliveredAt      *time.Time            `json:"delivered_at"`
 	SeenAt           *time.Time            `json:"seen_at"`
+	EditedAt         *time.Time            `json:"edited_at"`
 	CreatedAt        time.Time             `json:"created_at"`
 	UpdatedAt        time.Time             `json:"updated_at"`
 }
@@ -99,6 +112,7 @@ func MessageStore(r *web.Request) *web.Response {
 			ReplyTo:          eventReplyMessage(message.ReplyTo),
 			DeliveredAt:      message.DeliveredAt,
 			SeenAt:           message.SeenAt,
+			EditedAt:         message.EditedAt,
 			CreatedAt:        message.CreatedAt,
 			UpdatedAt:        message.UpdatedAt,
 		}); err != nil {
@@ -139,6 +153,76 @@ func MessageIndex(r *web.Request) *web.Response {
 	}))
 }
 
+func MessageUpdate(r *web.Request) *web.Response {
+	conversation, failure := participantConversation(r)
+	if failure != nil {
+		return failure
+	}
+
+	messageID, err := r.PathInt("message")
+	if err != nil {
+		return web.Abort(404)
+	}
+
+	message, err := model.Query[models.Message]().
+		WhereEq("id", messageID).
+		WhereEq("conversation_id", conversation.ID).
+		First(r)
+	if err != nil {
+		var notFound *db.NotFoundError
+		if errors.As(err, &notFound) {
+			return web.Abort(404)
+		}
+		return web.Fail(err)
+	}
+
+	if err := auth.Authorize(r, models.UpdateMessage(&message)); err != nil {
+		return web.Fail(err)
+	}
+
+	form, err := r.Validate[UpdateMessage]()
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	err = db.Transaction(r, func(ctx context.Context) error {
+		now := date.Now(ctx)
+		if err := model.Update(ctx, &message, db.Values{
+			"content":   strings.TrimSpace(form.Content),
+			"edited_at": now,
+		}); err != nil {
+			return err
+		}
+
+		loaded, err := model.Query[models.Message]().
+			With("sender", "reply_to", "reply_to.sender").
+			Find(ctx, message.ID)
+		if err != nil {
+			return err
+		}
+		message = loaded
+
+		return event.Dispatch(broadcast.ToOthers(ctx), events.MessageUpdated{
+			ID:               message.ID,
+			ConversationID:   message.ConversationID,
+			Content:          message.Content,
+			Sender:           eventSender(message.Sender),
+			ReplyToMessageID: message.ReplyToMessageID,
+			ReplyTo:          eventReplyMessage(message.ReplyTo),
+			DeliveredAt:      message.DeliveredAt,
+			SeenAt:           message.SeenAt,
+			EditedAt:         message.EditedAt,
+			CreatedAt:        message.CreatedAt,
+			UpdatedAt:        message.UpdatedAt,
+		})
+	})
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	return web.JSON(messageResponse(&message))
+}
+
 func participantConversation(r *web.Request) (models.Conversation, *web.Response) {
 	conversationID, err := r.PathInt("conversation")
 	if err != nil {
@@ -177,6 +261,7 @@ func messageResponse(message *models.Message) MessageResponse {
 		ReplyTo:          replyTo,
 		DeliveredAt:      message.DeliveredAt,
 		SeenAt:           message.SeenAt,
+		EditedAt:         message.EditedAt,
 		CreatedAt:        message.CreatedAt,
 		UpdatedAt:        message.UpdatedAt,
 	}

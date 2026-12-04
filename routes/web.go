@@ -45,6 +45,7 @@ func Web(route *routing.Router, cfg *config.Config) {
 			route.Post("/{conversation}/typing", conversationtyping.Store).Name("conversation-typing.store")
 			route.Post("/{conversation}/messages", conversations.MessageStore).Name("conversation-messages.store")
 			route.Get("/{conversation}/messages", conversations.MessageIndex).Name("conversation-messages.index")
+			route.Patch("/{conversation}/messages/{message}", conversations.MessageUpdate).Name("conversation-messages.update")
 		})
 
 		route.Prefix("/api/presence").JSON().Group(func(route *routing.Router) {

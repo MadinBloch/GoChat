@@ -21,6 +21,7 @@ export interface ChatMessage {
     reply_to?: ReplyMessagePreview | null;
     delivered_at: string | null;
     seen_at: string | null;
+    edited_at?: string | null;
     created_at: string;
 }
 
@@ -38,6 +39,10 @@ export function replySenderLabel(
     return sender.name || 'Unknown user';
 }
 
+export function isMessageEdited(message: Pick<ChatMessage, 'edited_at'>): boolean {
+    return message.edited_at !== null && message.edited_at !== undefined && message.edited_at !== '';
+}
+
 export function normalizeBroadcastMessage(incoming: BroadcastChatMessage): ChatMessage {
     return {
         id: incoming.id,
@@ -47,8 +52,37 @@ export function normalizeBroadcastMessage(incoming: BroadcastChatMessage): ChatM
         reply_to: incoming.reply_to ?? null,
         delivered_at: incoming.delivered_at,
         seen_at: incoming.seen_at,
+        edited_at: incoming.edited_at ?? null,
         created_at: incoming.created_at,
     };
+}
+
+export function applyUpdatedMessage(messages: ChatMessage[], updated: ChatMessage): ChatMessage[] {
+    return messages.map((message) => {
+        if (message.id === updated.id) {
+            return {
+                ...message,
+                content: updated.content,
+                edited_at: updated.edited_at ?? null,
+                reply_to_message_id: updated.reply_to_message_id ?? message.reply_to_message_id ?? null,
+                reply_to: updated.reply_to !== undefined ? updated.reply_to : message.reply_to,
+                delivered_at: updated.delivered_at ?? message.delivered_at,
+                seen_at: updated.seen_at ?? message.seen_at,
+            };
+        }
+
+        if (message.reply_to && message.reply_to.id === updated.id) {
+            return {
+                ...message,
+                reply_to: {
+                    ...message.reply_to,
+                    content: updated.content,
+                },
+            };
+        }
+
+        return message;
+    });
 }
 
 export function buildMessagePayload(content: string, replyingTo: Pick<ChatMessage, 'id'> | null) {
@@ -78,13 +112,17 @@ export function MessageReplyQuote({ message, currentUserId, own, onJump }: Messa
                     event.stopPropagation();
                     onJump(replyTarget.id);
                 }}
-                className={`mb-1.5 block w-full rounded border-l-4 px-2.5 py-1.5 text-left transition hover:brightness-95 ${
-                    own ? 'border-emerald-600 bg-[#c7eec0]/80' : 'border-emerald-500 bg-slate-100'
+                className={`mb-2 block w-full rounded-lg border-l-4 px-2.5 py-1.5 text-left transition ${
+                    own
+                        ? 'border-blue-200 bg-blue-700/60 text-white hover:bg-blue-700/80'
+                        : 'border-blue-600 bg-blue-50/80 text-slate-800 hover:bg-blue-100/70'
                 }`}
                 aria-label={`Jump to original message from ${senderLabel}`}
             >
-                <p className="truncate text-[11px] font-semibold text-emerald-700">{senderLabel}</p>
-                <p className="line-clamp-2 break-words text-xs text-slate-600">
+                <p className={`truncate text-[11px] font-semibold ${own ? 'text-blue-100' : 'text-blue-700'}`}>
+                    {senderLabel}
+                </p>
+                <p className={`line-clamp-2 break-words text-xs ${own ? 'text-blue-50/95' : 'text-slate-600'}`}>
                     {replyTarget.content || 'Original message unavailable'}
                 </p>
             </button>
@@ -94,12 +132,14 @@ export function MessageReplyQuote({ message, currentUserId, own, onJump }: Messa
     if (message.reply_to_message_id !== null && message.reply_to_message_id !== undefined) {
         return (
             <div
-                className={`mb-1.5 rounded border-l-4 px-2.5 py-1.5 text-left ${
-                    own ? 'border-emerald-600/60 bg-[#c7eec0]/60' : 'border-slate-300 bg-slate-100'
+                className={`mb-2 rounded-lg border-l-4 px-2.5 py-1.5 text-left ${
+                    own
+                        ? 'border-blue-300/70 bg-blue-700/50 text-blue-100'
+                        : 'border-slate-300 bg-slate-100 text-slate-500'
                 }`}
                 aria-label="Original message unavailable"
             >
-                <p className="text-xs italic text-slate-500">Original message unavailable</p>
+                <p className="text-xs italic">Original message unavailable</p>
             </div>
         );
     }
@@ -117,9 +157,9 @@ export function ReplyComposerBar({ replyingTo, currentUserId, onCancel }: ReplyC
     const senderLabel = replySenderLabel(replyingTo.sender, currentUserId);
 
     return (
-        <div className="flex items-center justify-between gap-3 border-b border-slate-100 bg-slate-50 px-3 py-2">
-            <div className="min-w-0 flex-1 rounded border-l-4 border-emerald-600 bg-white px-2.5 py-1.5 shadow-xs">
-                <p className="truncate text-xs font-semibold text-emerald-700">Replying to {senderLabel}</p>
+        <div className="flex items-center justify-between gap-3 border-b border-slate-100 bg-blue-50/50 px-4 py-2">
+            <div className="min-w-0 flex-1 rounded-lg border-l-4 border-blue-600 bg-white px-3 py-1.5 shadow-xs">
+                <p className="truncate text-xs font-semibold text-blue-700">Replying to {senderLabel}</p>
                 <p className="truncate text-xs text-slate-600">{replyingTo.content}</p>
             </div>
             <button
@@ -127,7 +167,7 @@ export function ReplyComposerBar({ replyingTo, currentUserId, onCancel }: ReplyC
                 onClick={onCancel}
                 aria-label="Cancel reply"
                 title="Cancel reply"
-                className="flex size-7 shrink-0 items-center justify-center rounded-full text-slate-500 hover:bg-slate-200 hover:text-slate-700"
+                className="flex size-7 shrink-0 items-center justify-center rounded-full text-slate-500 transition hover:bg-blue-100/80 hover:text-slate-800"
             >
                 ×
             </button>

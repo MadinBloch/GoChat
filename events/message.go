@@ -23,8 +23,35 @@ type MessageCreated struct {
 	ReplyTo          *ReplyMessage `json:"reply_to"`
 	DeliveredAt      *time.Time    `json:"delivered_at"`
 	SeenAt           *time.Time    `json:"seen_at"`
+	EditedAt         *time.Time    `json:"edited_at"`
 	CreatedAt        time.Time     `json:"created_at"`
 	UpdatedAt        time.Time     `json:"updated_at"`
+}
+
+type MessageUpdated struct {
+	ID               int64         `json:"id"`
+	ConversationID   int64         `json:"conversation_id"`
+	Content          string        `json:"content"`
+	Sender           Sender        `json:"sender"`
+	ReplyToMessageID *int64        `json:"reply_to_message_id"`
+	ReplyTo          *ReplyMessage `json:"reply_to"`
+	DeliveredAt      *time.Time    `json:"delivered_at"`
+	SeenAt           *time.Time    `json:"seen_at"`
+	EditedAt         *time.Time    `json:"edited_at"`
+	CreatedAt        time.Time     `json:"created_at"`
+	UpdatedAt        time.Time     `json:"updated_at"`
+}
+
+func (MessageUpdated) BroadcastAs() string {
+	return "message.updated"
+}
+
+func (e MessageUpdated) BroadcastOn() []broadcast.Channel {
+	return []broadcast.Channel{broadcast.Private(fmt.Sprintf("conversations.%d", e.ConversationID))}
+}
+
+func (MessageUpdated) BroadcastNow() bool {
+	return true
 }
 
 type Sender struct {

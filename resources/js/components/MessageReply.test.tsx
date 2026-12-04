@@ -6,7 +6,9 @@ import {
     ChatParticipant,
     MessageReplyQuote,
     ReplyComposerBar,
+    applyUpdatedMessage,
     buildMessagePayload,
+    isMessageEdited,
     normalizeBroadcastMessage,
     replySenderLabel,
 } from './MessageReply';
@@ -91,6 +93,37 @@ describe('MessageReply helpers', () => {
         const normalizedStandalone = normalizeBroadcastMessage(standalone);
         expect(normalizedStandalone.reply_to_message_id).toBeNull();
         expect(normalizedStandalone.reply_to).toBeNull();
+        expect(normalizedStandalone.edited_at).toBeNull();
+    });
+
+    it('detects edited messages and updates matching messages and reply previews', () => {
+        const original = makeMessage({ id: 10, content: 'Initial', sender: alice, edited_at: null });
+        const reply = makeMessage({
+            id: 11,
+            content: 'Replying to initial',
+            sender: bob,
+            reply_to_message_id: 10,
+            reply_to: {
+                id: 10,
+                content: 'Initial',
+                sender: alice,
+                created_at: original.created_at,
+            },
+        });
+
+        expect(isMessageEdited(original)).toBe(false);
+
+        const updated: ChatMessage = {
+            ...original,
+            content: 'Edited content',
+            edited_at: '2026-12-04T12:05:00Z',
+        };
+        expect(isMessageEdited(updated)).toBe(true);
+
+        const next = applyUpdatedMessage([original, reply], updated);
+        expect(next[0].content).toBe('Edited content');
+        expect(next[0].edited_at).toBe('2026-12-04T12:05:00Z');
+        expect(next[1].reply_to?.content).toBe('Edited content');
     });
 });
 

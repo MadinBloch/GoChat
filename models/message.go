@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"go.laravel.com/auth"
 	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/model"
@@ -19,12 +20,22 @@ type Message struct {
 	Content          string     `json:"content"`
 	DeliveredAt      *time.Time `json:"delivered_at"`
 	SeenAt           *time.Time `json:"seen_at"`
+	EditedAt         *time.Time `json:"edited_at"`
 	CreatedAt        time.Time  `json:"created_at"`
 	UpdatedAt        time.Time  `json:"updated_at"`
 
 	Conversation *Conversation `json:"conversation,omitzero" model:"belongs_to"`
 	Sender       *User         `json:"sender,omitzero" model:"belongs_to,foreign_key=sender_id"`
 	ReplyTo      *Message      `json:"reply_to,omitzero" model:"belongs_to,foreign_key=reply_to_message_id"`
+}
+
+func UpdateMessage(message *Message) auth.Ability[User] {
+	return func(user *User) error {
+		if user == nil || message == nil || message.SenderID != user.ID {
+			return auth.Deny("You can only edit your own messages.")
+		}
+		return nil
+	}
 }
 
 func (m *Message) Creating(ctx context.Context) error {
@@ -75,7 +86,15 @@ func (m *Message) Updating(ctx context.Context, values db.Values) error {
 	}
 
 	_, err := m.validate(ctx)
-	return err
+	if err != nil {
+		return err
+	}
+
+	if _, hasContent := values["content"]; hasContent {
+		values["content"] = m.Content
+	}
+
+	return nil
 }
 
 func (m *Message) validate(ctx context.Context) (Conversation, error) {
