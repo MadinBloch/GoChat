@@ -1,17 +1,24 @@
 import { useConnectionStatus, useEcho, useEchoPresence, useSocketId } from '@laravel/echo-react';
 import { router } from '@inertiajs/react';
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
-import { MessageActionsMenu, MessageInlineEditor } from '@/components/MessageActions';
+import { DeleteMessageModal, MessageActionsMenu, MessageInlineEditor } from '@/components/MessageActions';
+import { MessageReactionsBar, QUICK_REACTION_EMOJIS, ReactionPickerPopover } from '@/components/MessageReactions';
 import {
     BroadcastChatMessage,
     ChatMessage,
     ChatParticipant,
     MessageReplyQuote,
+    ReactionSummary,
     ReplyComposerBar,
+    applyDeletedForEveryoneMessage,
+    applyMessageReactions,
     applyUpdatedMessage,
     buildMessagePayload,
+    isMessageDeleted,
     isMessageEdited,
+    myReactionForMessage,
     normalizeBroadcastMessage,
+    removeDeletedMessage,
 } from '@/components/MessageReply';
 
 interface Props {
@@ -22,12 +29,27 @@ type Participant = ChatParticipant;
 type Message = ChatMessage;
 type BroadcastMessage = BroadcastChatMessage;
 
+interface LastMessage {
+    id: number;
+    sender_id: number;
+    content: string;
+    deleted_at: string | null;
+    created_at: string;
+}
+
 interface Conversation {
     id: number;
     participant_one: Participant;
     participant_two: Participant;
     unread_count: number;
+    last_message?: LastMessage | null;
     updated_at: string;
+}
+
+interface BroadcastReactionsUpdated {
+    message_id: number;
+    conversation_id: number;
+    reactions: ReactionSummary[];
 }
 
 interface MessagePage {
@@ -301,6 +323,7 @@ interface ConversationPanelProps {
     socketId: string | undefined;
     onBack: () => void;
     onMarkRead: (conversationId: number) => Promise<void>;
+    onSyncConversation: (conversationId: number, lastMessage: LastMessage | null, reload?: boolean) => void;
 }
 
 function ConversationPanel({
@@ -312,6 +335,7 @@ function ConversationPanel({
     socketId,
     onBack,
     onMarkRead,
+    onSyncConversation,
 }: ConversationPanelProps) {
     const [messages, setMessages] = useState<Message[]>([]);
     const [loadingMessages, setLoadingMessages] = useState(true);
@@ -322,6 +346,10 @@ function ConversationPanel({
     const [typingName, setTypingName] = useState<string | null>(null);
     const [replyingTo, setReplyingTo] = useState<Message | null>(null);
     const [selectedMessageId, setSelectedMessageId] = useState<number | null>(null);
+    const [menuOpenMessageId, setMenuOpenMessageId] = useState<number | null>(null);
+    const [reactionPickerMessageId, setReactionPickerMessageId] = useState<number | null>(null);
+    const [showComposerEmojis, setShowComposerEmojis] = useState(false);
+    const [showScrollToBottom, setShowScrollToBottom] = useState(false);
     const [highlightedMessageId, setHighlightedMessageId] = useState<number | null>(null);
     const [unavailableNotice, setUnavailableNotice] = useState<string | null>(null);
 
@@ -330,6 +358,11 @@ function ConversationPanel({
     const [savingEdit, setSavingEdit] = useState(false);
     const [editError, setEditError] = useState<string | null>(null);
 
+    const [deletingState, setDeletingState] = useState<{ message: Message; mode: 'me' | 'everyone' } | null>(null);
+    const [deletingMode, setDeletingMode] = useState<'me' | 'everyone' | null>(null);
+    const [deleteError, setDeleteError] = useState<string | null>(null);
+
+    const scrollContainerRef = useRef<HTMLDivElement>(null);
     const endRef = useRef<HTMLDivElement>(null);
     const inputRef = useRef<HTMLInputElement>(null);
     const messageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -389,6 +422,17 @@ function ConversationPanel({
         [sendTypingStatus],
     );
 
+    const showUnavailableNotice = useCallback((notice: string) => {
+        setUnavailableNotice(notice);
+        if (unavailableTimerRef.current !== null) {
+            window.clearTimeout(unavailableTimerRef.current);
+        }
+        unavailableTimerRef.current = window.setTimeout(() => {
+            unavailableTimerRef.current = null;
+            setUnavailableNotice(null);
+        }, 3000);
+    }, []);
+
     const loadMessages = useCallback(
         async (showLoading: boolean) => {
             if (showLoading) {
@@ -433,8 +477,15 @@ function ConversationPanel({
                     ? current
                     : [...current, normalizeBroadcastMessage(incoming)],
             );
+            onSyncConversation(conversation.id, {
+                id: incoming.id,
+                sender_id: incoming.sender.id,
+                content: incoming.content,
+                deleted_at: incoming.deleted_at ?? null,
+                created_at: incoming.created_at,
+            });
         },
-        [conversation.id, user.id],
+        [conversation.id, onSyncConversation, user.id],
     );
 
     useEcho<BroadcastMessage>(
@@ -444,6 +495,66 @@ function ConversationPanel({
             if (incoming.conversation_id !== conversation.id) return;
             const normalized = normalizeBroadcastMessage(incoming);
             setMessages((current) => applyUpdatedMessage(current, normalized));
+            onSyncConversation(conversation.id, {
+                id: incoming.id,
+                sender_id: incoming.sender.id,
+                content: incoming.content,
+                deleted_at: incoming.deleted_at ?? null,
+                created_at: incoming.created_at,
+            });
+        },
+        [conversation.id, onSyncConversation],
+    );
+
+    useEcho<BroadcastMessage>(
+        `conversations.${conversation.id}`,
+        '.message.deleted',
+        (incoming) => {
+            if (incoming.conversation_id !== conversation.id) return;
+            const deletedMessage = normalizeBroadcastMessage(incoming);
+            setMessages((current) => applyDeletedForEveryoneMessage(current, deletedMessage));
+            onSyncConversation(conversation.id, {
+                id: incoming.id,
+                sender_id: incoming.sender.id,
+                content: '',
+                deleted_at: deletedMessage.deleted_at ?? new Date().toISOString(),
+                created_at: incoming.created_at,
+            });
+            setReplyingTo((current) => {
+                if (current?.id === incoming.id) {
+                    showUnavailableNotice('The message you were replying to was deleted.');
+                    return null;
+                }
+                return current;
+            });
+            setEditingMessageId((current) => {
+                if (current === incoming.id) {
+                    showUnavailableNotice('This message was deleted.');
+                    return null;
+                }
+                return current;
+            });
+            setSelectedMessageId((current) => (current === incoming.id ? null : current));
+            setMenuOpenMessageId((current) => (current === incoming.id ? null : current));
+            setReactionPickerMessageId((current) => (current === incoming.id ? null : current));
+            setDeletingState((current) =>
+                current?.message.id === incoming.id
+                    ? {
+                          message: { ...current.message, content: '', deleted_at: deletedMessage.deleted_at },
+                          mode: 'me',
+                      }
+                    : current,
+            );
+        },
+        [conversation.id, onSyncConversation, showUnavailableNotice],
+    );
+
+    useEcho<BroadcastReactionsUpdated>(
+        `conversations.${conversation.id}`,
+        '.message.reactions.updated',
+        (incoming) => {
+            if (incoming.conversation_id !== conversation.id) return;
+            setMessages((current) => applyMessageReactions(current, incoming.message_id, incoming.reactions ?? []));
         },
         [conversation.id],
     );
@@ -597,21 +708,142 @@ function ConversationPanel({
     function startReply(message: Message) {
         setReplyingTo(message);
         setSelectedMessageId(null);
+        setMenuOpenMessageId(null);
+        setReactionPickerMessageId(null);
         inputRef.current?.focus();
     }
 
     function startEdit(message: Message) {
-        if (message.sender.id !== user.id) return;
+        if (message.sender.id !== user.id || isMessageDeleted(message)) return;
         setEditingMessageId(message.id);
         setEditingDraft(message.content);
         setEditError(null);
         setSelectedMessageId(null);
+        setMenuOpenMessageId(null);
+        setReactionPickerMessageId(null);
     }
 
     function cancelEdit() {
         setEditingMessageId(null);
         setEditingDraft('');
         setEditError(null);
+    }
+
+    function startDelete(message: Message, mode: 'me' | 'everyone') {
+        setDeletingState({ message, mode });
+        setDeleteError(null);
+        setSelectedMessageId(null);
+        setMenuOpenMessageId(null);
+        setReactionPickerMessageId(null);
+    }
+
+    function cancelDelete() {
+        if (deletingMode !== null) return;
+        setDeletingState(null);
+        setDeleteError(null);
+    }
+
+    async function toggleReaction(messageId: number, emoji: string) {
+        setReactionPickerMessageId(null);
+        setMenuOpenMessageId(null);
+        setSelectedMessageId(null);
+
+        try {
+            const response = await fetch(`/api/conversations/${conversation.id}/messages/${messageId}/reactions`, {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {
+                    Accept: 'application/json',
+                    'Content-Type': 'application/json',
+                    'X-XSRF-TOKEN': getXsrfToken(),
+                    ...(socketId ? { 'X-Socket-ID': socketId } : {}),
+                },
+                body: JSON.stringify({ emoji }),
+            });
+            if (!response.ok) {
+                showUnavailableNotice(await extractErrorMessage(response, 'Unable to update reaction.'));
+                return;
+            }
+            const data = (await response.json()) as { message_id: number; reactions: ReactionSummary[] };
+            setMessages((current) => applyMessageReactions(current, data.message_id, data.reactions ?? []));
+        } catch {
+            showUnavailableNotice('Network error while updating reaction.');
+        }
+    }
+
+    async function confirmDeleteForMe() {
+        if (!deletingState || deletingMode !== null) return;
+
+        const targetId = deletingState.message.id;
+        setDeletingMode('me');
+        setDeleteError(null);
+        try {
+            const response = await fetch(`/api/conversations/${conversation.id}/messages/${targetId}/deletions`, {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {
+                    Accept: 'application/json',
+                    'X-XSRF-TOKEN': getXsrfToken(),
+                    ...(socketId ? { 'X-Socket-ID': socketId } : {}),
+                },
+            });
+
+            if (!response.ok) {
+                setDeleteError(await extractErrorMessage(response, 'Unable to delete message.'));
+                return;
+            }
+
+            setMessages((current) => removeDeletedMessage(current, targetId));
+            setReplyingTo((current) => (current?.id === targetId ? null : current));
+            setEditingMessageId((current) => (current === targetId ? null : current));
+            setDeletingState(null);
+            onSyncConversation(conversation.id, null, true);
+        } catch {
+            setDeleteError('Network error while deleting message. Please try again.');
+        } finally {
+            setDeletingMode(null);
+        }
+    }
+
+    async function confirmDeleteForEveryone() {
+        if (!deletingState || deletingMode !== null || deletingState.message.sender.id !== user.id) return;
+
+        const targetId = deletingState.message.id;
+        setDeletingMode('everyone');
+        setDeleteError(null);
+        try {
+            const response = await fetch(`/api/conversations/${conversation.id}/messages/${targetId}`, {
+                method: 'DELETE',
+                credentials: 'same-origin',
+                headers: {
+                    Accept: 'application/json',
+                    'X-XSRF-TOKEN': getXsrfToken(),
+                    ...(socketId ? { 'X-Socket-ID': socketId } : {}),
+                },
+            });
+
+            if (!response.ok) {
+                setDeleteError(await extractErrorMessage(response, 'Unable to delete message for everyone.'));
+                return;
+            }
+
+            const updated = (await response.json()) as Message;
+            setMessages((current) => applyDeletedForEveryoneMessage(current, updated));
+            onSyncConversation(conversation.id, {
+                id: updated.id,
+                sender_id: updated.sender.id,
+                content: '',
+                deleted_at: updated.deleted_at ?? new Date().toISOString(),
+                created_at: updated.created_at,
+            });
+            setReplyingTo((current) => (current?.id === targetId ? null : current));
+            setEditingMessageId((current) => (current === targetId ? null : current));
+            setDeletingState(null);
+        } catch {
+            setDeleteError('Network error while deleting message. Please try again.');
+        } finally {
+            setDeletingMode(null);
+        }
     }
 
     async function saveEdit() {
@@ -640,6 +872,13 @@ function ConversationPanel({
 
             const updated = (await response.json()) as Message;
             setMessages((current) => applyUpdatedMessage(current, updated));
+            onSyncConversation(conversation.id, {
+                id: updated.id,
+                sender_id: updated.sender.id,
+                content: updated.content,
+                deleted_at: updated.deleted_at ?? null,
+                created_at: updated.created_at,
+            });
             setEditingMessageId(null);
             setEditingDraft('');
         } catch {
@@ -651,20 +890,25 @@ function ConversationPanel({
 
     function toggleSelectedMessage(messageId: number) {
         if (editingMessageId === messageId) return;
+        setReactionPickerMessageId(null);
         setSelectedMessageId((current) => (current === messageId ? null : messageId));
+    }
+
+    function handleMessagesScroll() {
+        const container = scrollContainerRef.current;
+        if (!container) return;
+        const distanceFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
+        setShowScrollToBottom(distanceFromBottom > 180);
+    }
+
+    function scrollToBottom() {
+        endRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
 
     function scrollToMessage(messageId: number) {
         const target = messageRefs.current.get(messageId);
         if (!target) {
-            setUnavailableNotice('Original message is unavailable.');
-            if (unavailableTimerRef.current !== null) {
-                window.clearTimeout(unavailableTimerRef.current);
-            }
-            unavailableTimerRef.current = window.setTimeout(() => {
-                unavailableTimerRef.current = null;
-                setUnavailableNotice(null);
-            }, 3000);
+            showUnavailableNotice('Original message is unavailable.');
             return;
         }
 
@@ -709,9 +953,17 @@ function ConversationPanel({
             setMessages((current) =>
                 current.some((existing) => existing.id === message.id) ? current : [...current, message],
             );
+            onSyncConversation(conversation.id, {
+                id: message.id,
+                sender_id: message.sender.id,
+                content: message.content,
+                deleted_at: message.deleted_at ?? null,
+                created_at: message.created_at,
+            });
             setDraft('');
             setReplyingTo(null);
             setSelectedMessageId(null);
+            setShowComposerEmojis(false);
         } catch {
             setSendError('Network error while sending message. Please try again.');
         } finally {
@@ -774,7 +1026,16 @@ function ConversationPanel({
                 </span>
             </header>
 
-            <div className="flex-1 overflow-y-auto bg-slate-50 bg-[radial-gradient(circle_at_top_right,rgba(219,234,254,0.45),transparent_50%)] px-3 py-4 sm:px-6">
+            <div
+                ref={scrollContainerRef}
+                onScroll={handleMessagesScroll}
+                onClick={() => {
+                    if (reactionPickerMessageId !== null) setReactionPickerMessageId(null);
+                    if (menuOpenMessageId !== null) setMenuOpenMessageId(null);
+                    if (showComposerEmojis) setShowComposerEmojis(false);
+                }}
+                className="relative flex-1 overflow-y-auto bg-slate-50 px-3 py-4 sm:px-6"
+            >
                 {loadingMessages ? (
                     <div className="mx-auto flex max-w-3xl flex-col gap-3 py-4" aria-label="Loading messages">
                         <div className="h-12 w-56 self-start rounded-2xl rounded-tl-sm bg-white shadow-xs" />
@@ -805,22 +1066,29 @@ function ConversationPanel({
                         </div>
                     </div>
                 ) : (
-                    <div className="mx-auto flex max-w-3xl flex-col gap-2">
+                    <div className="mx-auto flex max-w-3xl flex-col">
                         {messages.map((message, index) => {
                             const own = message.sender.id === user.id;
                             const showSeenTime = own && message.id === lastSeenOwnMessageId && message.seen_at !== null;
                             const isHighlighted = highlightedMessageId === message.id;
                             const isSelected = selectedMessageId === message.id;
-                            const isEditing = editingMessageId === message.id;
+                            const isMenuOpen = menuOpenMessageId === message.id;
+                            const deleted = isMessageDeleted(message);
+                            const isEditing = !deleted && editingMessageId === message.id;
                             const edited = isMessageEdited(message);
                             const previous = index > 0 ? messages[index - 1] : null;
                             const showDateDivider =
                                 !previous || dateDayKey(previous.created_at) !== dateDayKey(message.created_at);
+                            const sameSenderAsPrev =
+                                previous !== null && !showDateDivider && previous.sender.id === message.sender.id;
+                            const reactions = message.reactions ?? [];
+                            const activeReaction = myReactionForMessage(message, user.id);
+                            const showPicker = !deleted && reactionPickerMessageId === message.id;
 
                             return (
-                                <div key={message.id}>
+                                <div key={message.id} className={index === 0 ? '' : sameSenderAsPrev ? 'mt-1' : 'mt-3'}>
                                     {showDateDivider && (
-                                        <div className="my-2 flex justify-center">
+                                        <div className="my-3 flex justify-center">
                                             <span className="rounded-full border border-slate-200/80 bg-white px-3 py-0.5 text-[11px] font-medium text-slate-500 shadow-2xs">
                                                 {formatDateDivider(message.created_at)}
                                             </span>
@@ -834,21 +1102,29 @@ function ConversationPanel({
                                                 messageRefs.current.delete(message.id);
                                             }
                                         }}
-                                        className={`group flex flex-col ${own ? 'items-end' : 'items-start'}`}
+                                        className={`group relative flex flex-col ${own ? 'items-end' : 'items-start'}`}
                                     >
                                         <div
-                                            className={`flex max-w-[90%] items-center gap-1.5 sm:max-w-[75%] ${
+                                            className={`relative flex max-w-[85%] items-center gap-1.5 sm:max-w-[70%] ${
                                                 own ? 'flex-row-reverse' : 'flex-row'
                                             }`}
                                         >
+                                            {showPicker && (
+                                                <ReactionPickerPopover
+                                                    activeEmoji={activeReaction}
+                                                    own={own}
+                                                    onSelect={(emoji) => void toggleReaction(message.id, emoji)}
+                                                    onClose={() => setReactionPickerMessageId(null)}
+                                                />
+                                            )}
                                             <div
                                                 onClick={() => toggleSelectedMessage(message.id)}
-                                                className={`min-w-0 rounded-2xl px-3.5 py-2.5 transition ${
+                                                className={`min-w-0 rounded-2xl px-3.5 py-2 transition-colors ${
                                                     isEditing ? '' : 'cursor-pointer'
                                                 } ${
                                                     own
-                                                        ? 'rounded-tr-sm bg-blue-600 text-white shadow-sm shadow-blue-600/15'
-                                                        : 'rounded-tl-sm border border-slate-200/80 bg-white text-slate-900 shadow-xs'
+                                                        ? 'rounded-tr-sm bg-blue-600 text-white shadow-xs'
+                                                        : 'rounded-tl-sm border border-slate-200/90 bg-white text-slate-900 shadow-2xs'
                                                 } ${
                                                     isHighlighted
                                                         ? 'ring-2 ring-blue-500 ring-offset-2 ring-offset-slate-50'
@@ -857,13 +1133,43 @@ function ConversationPanel({
                                                           : ''
                                                 }`}
                                             >
-                                                <MessageReplyQuote
-                                                    message={message}
-                                                    currentUserId={user.id}
-                                                    own={own}
-                                                    onJump={scrollToMessage}
-                                                />
-                                                {isEditing ? (
+                                                {!deleted && (
+                                                    <MessageReplyQuote
+                                                        message={message}
+                                                        currentUserId={user.id}
+                                                        own={own}
+                                                        onJump={scrollToMessage}
+                                                    />
+                                                )}
+                                                {deleted ? (
+                                                    <p
+                                                        className={`flex items-center gap-1.5 text-[13px] italic ${
+                                                            own ? 'text-blue-100/90' : 'text-slate-500'
+                                                        }`}
+                                                    >
+                                                        <svg
+                                                            viewBox="0 0 20 20"
+                                                            fill="none"
+                                                            className="size-3.5 shrink-0"
+                                                            aria-hidden="true"
+                                                        >
+                                                            <circle
+                                                                cx="10"
+                                                                cy="10"
+                                                                r="7"
+                                                                stroke="currentColor"
+                                                                strokeWidth="1.6"
+                                                            />
+                                                            <path
+                                                                d="M5.5 14.5L14.5 5.5"
+                                                                stroke="currentColor"
+                                                                strokeWidth="1.6"
+                                                                strokeLinecap="round"
+                                                            />
+                                                        </svg>
+                                                        <span>This message was deleted</span>
+                                                    </p>
+                                                ) : isEditing ? (
                                                     <MessageInlineEditor
                                                         draft={editingDraft}
                                                         saving={savingEdit}
@@ -901,12 +1207,43 @@ function ConversationPanel({
                                             {!isEditing && (
                                                 <MessageActionsMenu
                                                     own={own}
-                                                    visible={isSelected}
+                                                    deleted={deleted}
+                                                    visible={isSelected || showPicker}
+                                                    open={isMenuOpen}
+                                                    onToggleOpen={() => {
+                                                        setReactionPickerMessageId(null);
+                                                        setMenuOpenMessageId((current) =>
+                                                            current === message.id ? null : message.id,
+                                                        );
+                                                    }}
+                                                    onClose={() => setMenuOpenMessageId(null)}
+                                                    onReact={
+                                                        !deleted
+                                                            ? () =>
+                                                                  setReactionPickerMessageId((current) =>
+                                                                      current === message.id ? null : message.id,
+                                                                  )
+                                                            : undefined
+                                                    }
                                                     onReply={() => startReply(message)}
-                                                    onEdit={own ? () => startEdit(message) : undefined}
+                                                    onEdit={own && !deleted ? () => startEdit(message) : undefined}
+                                                    onDeleteForMe={() => startDelete(message, 'me')}
+                                                    onDeleteForEveryone={
+                                                        own && !deleted
+                                                            ? () => startDelete(message, 'everyone')
+                                                            : undefined
+                                                    }
                                                 />
                                             )}
                                         </div>
+                                        {!deleted && (
+                                            <MessageReactionsBar
+                                                reactions={reactions}
+                                                currentUserId={user.id}
+                                                own={own}
+                                                onToggle={(emoji) => void toggleReaction(message.id, emoji)}
+                                            />
+                                        )}
                                         {showSeenTime && message.seen_at && (
                                             <span className="mt-0.5 px-1 text-[11px] font-medium text-blue-600">
                                                 {formatSeenTime(message.seen_at)}
@@ -931,9 +1268,52 @@ function ConversationPanel({
                         <div ref={endRef} />
                     </div>
                 )}
+                {showScrollToBottom && (
+                    <div className="sticky bottom-2 flex justify-end pr-1">
+                        <button
+                            type="button"
+                            onClick={scrollToBottom}
+                            aria-label="Scroll to latest messages"
+                            title="Jump to latest"
+                            className="flex size-9 items-center justify-center rounded-full border border-blue-200 bg-white text-blue-600 shadow-md transition hover:bg-blue-50"
+                        >
+                            <svg viewBox="0 0 20 20" fill="none" className="size-4" aria-hidden="true">
+                                <path
+                                    d="M10 4v12m-5-5 5 5 5-5"
+                                    stroke="currentColor"
+                                    strokeWidth="1.8"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                />
+                            </svg>
+                        </button>
+                    </div>
+                )}
             </div>
 
-            <div className="shrink-0 border-t border-slate-200/80 bg-white">
+            <div className="relative shrink-0 border-t border-slate-200/80 bg-white">
+                {showComposerEmojis && (
+                    <div
+                        role="listbox"
+                        aria-label="Insert emoji"
+                        className="flex flex-wrap items-center gap-1 border-b border-slate-100 bg-slate-50/90 px-4 py-2"
+                    >
+                        {QUICK_REACTION_EMOJIS.map((emoji) => (
+                            <button
+                                key={emoji}
+                                type="button"
+                                onClick={() => {
+                                    handleDraftChange(`${draft}${emoji}`);
+                                    inputRef.current?.focus();
+                                }}
+                                aria-label={`Insert ${emoji}`}
+                                className="flex size-8 items-center justify-center rounded-lg text-base transition hover:bg-blue-100/70"
+                            >
+                                {emoji}
+                            </button>
+                        ))}
+                    </div>
+                )}
                 {unavailableNotice && (
                     <div
                         role="status"
@@ -965,7 +1345,31 @@ function ConversationPanel({
                         onCancel={() => setReplyingTo(null)}
                     />
                 )}
-                <form onSubmit={sendMessage} className="flex items-center gap-2.5 p-3 sm:px-4">
+                <form onSubmit={sendMessage} className="flex items-center gap-2 p-3 sm:px-4">
+                    <button
+                        type="button"
+                        onClick={() => setShowComposerEmojis((current) => !current)}
+                        aria-label="Toggle emoji picker"
+                        aria-expanded={showComposerEmojis}
+                        title="Insert emoji"
+                        className={`flex size-10 shrink-0 items-center justify-center rounded-xl border transition ${
+                            showComposerEmojis
+                                ? 'border-blue-300 bg-blue-50 text-blue-600'
+                                : 'border-slate-200 bg-slate-50 text-slate-500 hover:bg-slate-100 hover:text-slate-700'
+                        }`}
+                    >
+                        <svg viewBox="0 0 20 20" fill="none" className="size-5" aria-hidden="true">
+                            <circle cx="10" cy="10" r="7" stroke="currentColor" strokeWidth="1.6" />
+                            <circle cx="7.75" cy="8.75" r="0.85" fill="currentColor" />
+                            <circle cx="12.25" cy="8.75" r="0.85" fill="currentColor" />
+                            <path
+                                d="M7.25 11.75C7.9 13 8.85 13.5 10 13.5C11.15 13.5 12.1 13 12.75 11.75"
+                                stroke="currentColor"
+                                strokeWidth="1.5"
+                                strokeLinecap="round"
+                            />
+                        </svg>
+                    </button>
                     <input
                         ref={inputRef}
                         value={draft}
@@ -974,6 +1378,9 @@ function ConversationPanel({
                             if (event.key === 'Escape') {
                                 if (replyingTo) setReplyingTo(null);
                                 if (selectedMessageId !== null) setSelectedMessageId(null);
+                                if (menuOpenMessageId !== null) setMenuOpenMessageId(null);
+                                if (reactionPickerMessageId !== null) setReactionPickerMessageId(null);
+                                if (showComposerEmojis) setShowComposerEmojis(false);
                             }
                         }}
                         placeholder={replyingTo ? 'Type a reply...' : 'Write a message...'}
@@ -998,6 +1405,23 @@ function ConversationPanel({
                     </button>
                 </form>
             </div>
+            {deletingState && (
+                <DeleteMessageModal
+                    mode={deletingState.mode}
+                    own={deletingState.message.sender.id === user.id}
+                    alreadyDeletedForEveryone={isMessageDeleted(deletingState.message)}
+                    messageContent={deletingState.message.content}
+                    deletingMode={deletingMode}
+                    error={deleteError}
+                    onDeleteForMe={() => void confirmDeleteForMe()}
+                    onDeleteForEveryone={
+                        deletingState.message.sender.id === user.id && !isMessageDeleted(deletingState.message)
+                            ? () => void confirmDeleteForEveryone()
+                            : undefined
+                    }
+                    onCancel={cancelDelete}
+                />
+            )}
         </>
     );
 }
@@ -1270,6 +1694,8 @@ export default function Dashboard({ user }: Props) {
 
             if (incoming.unread_count > 0) {
                 void markConversationDelivered(incoming.conversation_id);
+                void loadConversations();
+                return;
             }
 
             const exists = conversationsRef.current.some(
@@ -1347,6 +1773,38 @@ export default function Dashboard({ user }: Props) {
             void loadConversations();
         }
     }, [connectionStatus, loadConversations, markAllDelivered, sendHeartbeat]);
+
+    const syncConversationLastMessage = useCallback(
+        (conversationId: number, lastMessage: LastMessage | null, reload = false) => {
+            if (reload) {
+                void loadConversations();
+                return;
+            }
+            if (!lastMessage) return;
+
+            setConversations((current) => {
+                const updated = current.map((conversation) => {
+                    if (conversation.id !== conversationId) return conversation;
+                    if (conversation.last_message && conversation.last_message.id > lastMessage.id) {
+                        return conversation;
+                    }
+                    return {
+                        ...conversation,
+                        last_message: lastMessage,
+                        updated_at: lastMessage.created_at,
+                    };
+                });
+
+                return [...updated].sort((a, b) => {
+                    const ta = new Date(a.last_message?.created_at ?? a.updated_at).getTime();
+                    const tb = new Date(b.last_message?.created_at ?? b.updated_at).getTime();
+                    if (ta !== tb) return tb - ta;
+                    return b.id - a.id;
+                });
+            });
+        },
+        [loadConversations],
+    );
 
     function handleLogout() {
         wentOfflineRef.current = true;
@@ -1591,6 +2049,21 @@ export default function Dashboard({ user }: Props) {
                                     const presence = presenceFor(participant);
                                     const unreadCount = conversation.unread_count ?? 0;
                                     const isActive = selectedId === conversation.id;
+                                    const lastMessage = conversation.last_message ?? null;
+                                    const lastMessageDeleted =
+                                        lastMessage !== null &&
+                                        lastMessage.deleted_at !== null &&
+                                        lastMessage.deleted_at !== undefined;
+                                    const lastMessagePrefix =
+                                        lastMessage && lastMessage.sender_id === user.id ? 'You: ' : '';
+                                    const lastMessagePreview = lastMessage
+                                        ? lastMessageDeleted
+                                            ? 'This message was deleted'
+                                            : `${lastMessagePrefix}${lastMessage.content}`
+                                        : presence.is_online
+                                          ? 'Online'
+                                          : formatLastSeen(presence.last_seen_at);
+
                                     return (
                                         <button
                                             type="button"
@@ -1617,6 +2090,26 @@ export default function Dashboard({ user }: Props) {
                                                     <p className="truncate text-sm font-semibold text-slate-900">
                                                         {participant.name}
                                                     </p>
+                                                    {lastMessage && (
+                                                        <span className="shrink-0 text-[11px] text-slate-400">
+                                                            {timestamp(lastMessage.created_at)}
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                <div className="mt-0.5 flex items-center justify-between gap-2">
+                                                    <p
+                                                        className={`truncate text-xs ${
+                                                            lastMessageDeleted
+                                                                ? 'italic text-slate-400'
+                                                                : !lastMessage && presence.is_online
+                                                                  ? 'font-medium text-emerald-600'
+                                                                  : unreadCount > 0
+                                                                    ? 'font-medium text-slate-700'
+                                                                    : 'text-slate-500'
+                                                        }`}
+                                                    >
+                                                        {lastMessagePreview}
+                                                    </p>
                                                     {unreadCount > 0 && (
                                                         <span
                                                             aria-label={`${unreadCount} unread messages`}
@@ -1626,17 +2119,6 @@ export default function Dashboard({ user }: Props) {
                                                         </span>
                                                     )}
                                                 </div>
-                                                <p
-                                                    className={`mt-0.5 truncate text-xs ${
-                                                        presence.is_online
-                                                            ? 'font-medium text-emerald-600'
-                                                            : 'text-slate-500'
-                                                    }`}
-                                                >
-                                                    {presence.is_online
-                                                        ? 'Online'
-                                                        : formatLastSeen(presence.last_seen_at)}
-                                                </p>
                                             </div>
                                         </button>
                                     );
@@ -1660,10 +2142,11 @@ export default function Dashboard({ user }: Props) {
                             socketId={socketId}
                             onBack={() => setSelectedId(null)}
                             onMarkRead={markConversationRead}
+                            onSyncConversation={syncConversationLastMessage}
                         />
                     ) : (
-                        <div className="hidden h-full items-center justify-center bg-[radial-gradient(circle_at_top,rgba(219,234,254,0.55),transparent_60%)] p-8 md:flex">
-                            <div className="max-w-sm rounded-2xl border border-blue-100 bg-white p-8 text-center shadow-sm">
+                        <div className="hidden h-full items-center justify-center bg-slate-50 p-8 md:flex">
+                            <div className="max-w-sm rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-xs">
                                 <div className="mx-auto flex justify-center">
                                     <BrandMark />
                                 </div>
@@ -1686,8 +2169,8 @@ export default function Dashboard({ user }: Props) {
                 </section>
 
                 {showNewChat && (
-                    <aside className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-2xs">
-                        <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl">
+                    <aside className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+                        <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl">
                             <header className="flex items-center justify-between">
                                 <div>
                                     <h2 className="text-lg font-bold text-slate-900">New Chat</h2>

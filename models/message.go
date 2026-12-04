@@ -21,21 +21,36 @@ type Message struct {
 	DeliveredAt      *time.Time `json:"delivered_at"`
 	SeenAt           *time.Time `json:"seen_at"`
 	EditedAt         *time.Time `json:"edited_at"`
+	DeletedAt        *time.Time `json:"deleted_at"`
 	CreatedAt        time.Time  `json:"created_at"`
 	UpdatedAt        time.Time  `json:"updated_at"`
 
-	Conversation *Conversation `json:"conversation,omitzero" model:"belongs_to"`
-	Sender       *User         `json:"sender,omitzero" model:"belongs_to,foreign_key=sender_id"`
-	ReplyTo      *Message      `json:"reply_to,omitzero" model:"belongs_to,foreign_key=reply_to_message_id"`
+	Conversation *Conversation     `json:"conversation,omitzero" model:"belongs_to"`
+	Sender       *User             `json:"sender,omitzero" model:"belongs_to,foreign_key=sender_id"`
+	ReplyTo      *Message          `json:"reply_to,omitzero" model:"belongs_to,foreign_key=reply_to_message_id"`
+	Reactions    []MessageReaction `json:"reactions,omitzero" model:"has_many"`
 }
 
 func UpdateMessage(message *Message) auth.Ability[User] {
 	return func(user *User) error {
-		if user == nil || message == nil || message.SenderID != user.ID {
+		if !ownsMessage(user, message) {
 			return auth.Deny("You can only edit your own messages.")
 		}
 		return nil
 	}
+}
+
+func DeleteMessageForEveryone(message *Message) auth.Ability[User] {
+	return func(user *User) error {
+		if !ownsMessage(user, message) {
+			return auth.Deny("You can only delete your own messages for everyone.")
+		}
+		return nil
+	}
+}
+
+func ownsMessage(user *User, message *Message) bool {
+	return user != nil && message != nil && message.SenderID == user.ID
 }
 
 func (m *Message) Creating(ctx context.Context) error {
@@ -84,6 +99,16 @@ func (m *Message) Updating(ctx context.Context, values db.Values) error {
 			m.ReplyToMessageID = &v
 		}
 	}
+	if rawDeletedAt, exists := values["deleted_at"]; exists {
+		switch v := rawDeletedAt.(type) {
+		case nil:
+			m.DeletedAt = nil
+		case *time.Time:
+			m.DeletedAt = v
+		case time.Time:
+			m.DeletedAt = &v
+		}
+	}
 
 	_, err := m.validate(ctx)
 	if err != nil {
@@ -99,7 +124,7 @@ func (m *Message) Updating(ctx context.Context, values db.Values) error {
 
 func (m *Message) validate(ctx context.Context) (Conversation, error) {
 	m.Content = strings.TrimSpace(m.Content)
-	if m.Content == "" {
+	if m.DeletedAt == nil && m.Content == "" {
 		return Conversation{}, fmt.Errorf("message content is required")
 	}
 	if m.ConversationID == 0 {
@@ -131,6 +156,9 @@ func (m *Message) validate(ctx context.Context) (Conversation, error) {
 		}
 		if parent.ConversationID != m.ConversationID {
 			return Conversation{}, fmt.Errorf("reply target message must belong to the same conversation")
+		}
+		if m.ID == 0 && parent.DeletedAt != nil {
+			return Conversation{}, fmt.Errorf("reply target message has been deleted")
 		}
 	}
 

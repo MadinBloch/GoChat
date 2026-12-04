@@ -398,6 +398,404 @@ func TestMessageEditRejectsNonParticipantsCrossConversationAndInvalidInput(t *te
 		AssertJSONPath("errors.content", []any{"The content field is required."})
 }
 
+func TestSenderCanDeleteOwnMessageForEveryone(t *testing.T) {
+	client := tests.New(t)
+	broadcasts := broadcasttest.New(client)
+	first := client.Create(factories.User)
+	second := client.Create(factories.User)
+	conversation := createConversationForTest(t, client, first, second)
+
+	original := createMessageForTest(t, client, conversation, first, "Delete me")
+	reply := models.Message{
+		ConversationID:   conversation.ID,
+		SenderID:         second.ID,
+		ReplyToMessageID: &original.ID,
+		Content:          "Reply to deleted message",
+	}
+	if err := model.Create(client.Context(), &reply); err != nil {
+		t.Fatal(err)
+	}
+
+	client.ActingAs(&first).
+		DeleteJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(original.ID)).
+		AssertOK().
+		AssertJSONPath("id", original.ID).
+		AssertJSONPath("content", "")
+
+	// Duplicate delete-for-everyone request is safe and idempotent.
+	client.ActingAs(&first).
+		DeleteJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(original.ID)).
+		AssertOK().
+		AssertJSONPath("id", original.ID).
+		AssertJSONPath("content", "")
+
+	reloaded, err := model.Find[models.Message](client.Context(), original.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.DeletedAt == nil || reloaded.Content != "" {
+		t.Fatalf("expected original message to be marked deleted with scrubbed content, got %+v", reloaded)
+	}
+
+	broadcasts.AssertBroadcastedTimes[events.MessageDeleted](1)
+	broadcasts.AssertBroadcasted(func(event events.MessageDeleted, b broadcasttest.Broadcast) bool {
+		return event.ID == original.ID &&
+			event.ConversationID == conversation.ID &&
+			event.Content == "" &&
+			event.DeletedAt != nil &&
+			len(b.Channels) == 1 &&
+			b.Channels[0] == broadcast.Private("conversations."+formatID(conversation.ID))
+	})
+
+	client.ActingAs(&second).
+		GetJSON("/api/conversations/"+formatID(conversation.ID)+"/messages").
+		AssertOK().
+		AssertJSONPath("total", 2).
+		AssertJSONPath("data.0.id", original.ID).
+		AssertJSONPath("data.0.content", "").
+		AssertJSONPath("data.1.id", reply.ID).
+		AssertJSONPath("data.1.reply_to_message_id", original.ID).
+		AssertJSONPath("data.1.reply_to.id", original.ID).
+		AssertJSONPath("data.1.reply_to.content", "")
+
+	// Deleted messages cannot be edited or newly replied to.
+	client.ActingAs(&first).
+		PatchJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(original.ID), map[string]any{
+			"content": "Cannot edit deleted",
+		}).
+		AssertStatus(http.StatusUnprocessableEntity)
+
+	client.ActingAs(&second).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages", map[string]any{
+			"content":             "Cannot reply to deleted",
+			"reply_to_message_id": original.ID,
+		}).
+		AssertStatus(http.StatusUnprocessableEntity).
+		AssertJSONPath("errors.reply_to_message_id", []any{"The selected reply to message id is invalid."})
+}
+
+func TestParticipantCanDeleteMessageForMeOnly(t *testing.T) {
+	client := tests.New(t)
+	broadcasts := broadcasttest.New(client)
+	first := client.Create(factories.User)
+	second := client.Create(factories.User)
+	conversation := createConversationForTest(t, client, first, second)
+
+	original := createMessageForTest(t, client, conversation, first, "Visible to sender only")
+	reply := models.Message{
+		ConversationID:   conversation.ID,
+		SenderID:         second.ID,
+		ReplyToMessageID: &original.ID,
+		Content:          "Reply stays visible",
+	}
+	if err := model.Create(client.Context(), &reply); err != nil {
+		t.Fatal(err)
+	}
+
+	// Recipient can delete incoming message for themselves.
+	client.ActingAs(&second).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(original.ID)+"/deletions", nil).
+		AssertStatus(http.StatusNoContent)
+
+	// Duplicate delete-for-me request succeeds idempotently.
+	client.ActingAs(&second).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(original.ID)+"/deletions", nil).
+		AssertStatus(http.StatusNoContent)
+
+	broadcasts.AssertNotBroadcasted[events.MessageDeleted]()
+
+	// Current user no longer sees the deleted message or its content in reply previews.
+	client.ActingAs(&second).
+		GetJSON("/api/conversations/"+formatID(conversation.ID)+"/messages").
+		AssertOK().
+		AssertJSONPath("total", 1).
+		AssertJSONPath("data.0.id", reply.ID).
+		AssertJSONPath("data.0.reply_to_message_id", original.ID).
+		AssertJSONPath("data.0.reply_to", nil)
+
+	// Other participant still sees the original message and reply preview.
+	client.ActingAs(&first).
+		GetJSON("/api/conversations/"+formatID(conversation.ID)+"/messages").
+		AssertOK().
+		AssertJSONPath("total", 2).
+		AssertJSONPath("data.0.id", original.ID).
+		AssertJSONPath("data.0.content", "Visible to sender only").
+		AssertJSONPath("data.1.id", reply.ID).
+		AssertJSONPath("data.1.reply_to.id", original.ID).
+		AssertJSONPath("data.1.reply_to.content", "Visible to sender only")
+}
+
+func TestDeletingUnreadMessageUpdatesRecipientUnreadCount(t *testing.T) {
+	client := tests.New(t)
+	broadcasts := broadcasttest.New(client)
+	first := client.Create(factories.User)
+	second := client.Create(factories.User)
+	conversation := createConversationForTest(t, client, first, second)
+
+	firstMsg := createMessageForTest(t, client, conversation, first, "First unread")
+	secondMsg := createMessageForTest(t, client, conversation, first, "Second unread")
+	thirdMsg := createMessageForTest(t, client, conversation, first, "Third unread")
+
+	// Delete for everyone decrements recipient unread count once.
+	client.ActingAs(&first).
+		DeleteJSON("/api/conversations/" + formatID(conversation.ID) + "/messages/" + formatID(firstMsg.ID)).
+		AssertOK()
+
+	// Duplicate delete for everyone must not double-decrement.
+	client.ActingAs(&first).
+		DeleteJSON("/api/conversations/" + formatID(conversation.ID) + "/messages/" + formatID(firstMsg.ID)).
+		AssertOK()
+
+	client.AssertDatabaseHas("conversation_unread_counts", map[string]any{
+		"conversation_id": conversation.ID,
+		"user_id":         second.ID,
+		"unread_count":    2,
+	})
+	broadcasts.AssertBroadcasted(func(event events.UnreadCountUpdated, b broadcasttest.Broadcast) bool {
+		return event.UserID == second.ID &&
+			event.ConversationID == conversation.ID &&
+			event.UnreadCount == 2 &&
+			len(b.Channels) == 1 &&
+			b.Channels[0] == broadcast.Private("users."+formatID(second.ID))
+	})
+
+	// Delete for me on an unread incoming message decrements current user's unread count once.
+	client.ActingAs(&second).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(secondMsg.ID)+"/deletions", nil).
+		AssertStatus(http.StatusNoContent)
+
+	client.ActingAs(&second).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(secondMsg.ID)+"/deletions", nil).
+		AssertStatus(http.StatusNoContent)
+
+	client.AssertDatabaseHas("conversation_unread_counts", map[string]any{
+		"conversation_id": conversation.ID,
+		"user_id":         second.ID,
+		"unread_count":    1,
+	})
+
+	// Reading conversation marks thirdMsg seen; deleting thirdMsg afterwards keeps unread_count at 0.
+	client.ActingAs(&second).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/read", nil).
+		AssertOK()
+
+	client.ActingAs(&first).
+		DeleteJSON("/api/conversations/" + formatID(conversation.ID) + "/messages/" + formatID(thirdMsg.ID)).
+		AssertOK()
+
+	client.AssertDatabaseHas("conversation_unread_counts", map[string]any{
+		"conversation_id": conversation.ID,
+		"user_id":         second.ID,
+		"unread_count":    0,
+	})
+}
+
+func TestOtherParticipantCannotDeleteAnotherUsersMessageForEveryone(t *testing.T) {
+	client := tests.New(t)
+	broadcasts := broadcasttest.New(client)
+	first := client.Create(factories.User)
+	second := client.Create(factories.User)
+	conversation := createConversationForTest(t, client, first, second)
+	message := createMessageForTest(t, client, conversation, first, "Keep this")
+
+	client.ActingAs(&second).
+		DeleteJSON("/api/conversations/" + formatID(conversation.ID) + "/messages/" + formatID(message.ID)).
+		AssertForbidden()
+
+	reloaded, err := model.Find[models.Message](client.Context(), message.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.DeletedAt != nil || reloaded.Content != "Keep this" {
+		t.Fatalf("expected message to remain intact, got %+v", reloaded)
+	}
+	broadcasts.AssertNotBroadcasted[events.MessageDeleted]()
+}
+
+func TestMessageDeleteRejectsUnauthenticatedNonParticipantAndCrossConversation(t *testing.T) {
+	client := tests.New(t)
+	first := client.Create(factories.User)
+	second := client.Create(factories.User)
+	outside := client.Create(factories.User)
+	conversation := createConversationForTest(t, client, first, second)
+	otherConversation := createConversationForTest(t, client, first, outside)
+	message := createMessageForTest(t, client, conversation, first, "In chat")
+	otherMessage := createMessageForTest(t, client, otherConversation, first, "Other chat")
+
+	client.DeleteJSON("/api/conversations/" + formatID(conversation.ID) + "/messages/" + formatID(message.ID)).
+		AssertUnauthorized()
+	client.PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(message.ID)+"/deletions", nil).
+		AssertUnauthorized()
+
+	client.ActingAs(&outside).
+		DeleteJSON("/api/conversations/" + formatID(conversation.ID) + "/messages/" + formatID(message.ID)).
+		AssertStatus(http.StatusNotFound)
+	client.ActingAs(&outside).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(message.ID)+"/deletions", nil).
+		AssertStatus(http.StatusNotFound)
+
+	client.ActingAs(&first).
+		DeleteJSON("/api/conversations/" + formatID(conversation.ID) + "/messages/" + formatID(otherMessage.ID)).
+		AssertStatus(http.StatusNotFound)
+	client.ActingAs(&first).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(otherMessage.ID)+"/deletions", nil).
+		AssertStatus(http.StatusNotFound)
+}
+
+func TestParticipantsCanReactToggleReplaceAndRemoveReactions(t *testing.T) {
+	client := tests.New(t)
+	broadcasts := broadcasttest.New(client)
+	first := client.Create(factories.User)
+	second := client.Create(factories.User)
+	conversation := createConversationForTest(t, client, first, second)
+	message := createMessageForTest(t, client, conversation, first, "Great news!")
+
+	// First user adds 👍.
+	client.ActingAs(&first).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(message.ID)+"/reactions", map[string]any{
+			"emoji": "👍",
+		}).
+		AssertOK().
+		AssertJSONPath("message_id", message.ID).
+		AssertJSONCount("reactions", 1).
+		AssertJSONPath("reactions.0.emoji", "👍").
+		AssertJSONPath("reactions.0.count", 1).
+		AssertJSONPath("reactions.0.user_ids.0", first.ID)
+
+	// Second user also reacts with 👍 -> count becomes 2.
+	client.ActingAs(&second).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(message.ID)+"/reactions", map[string]any{
+			"emoji": "👍",
+		}).
+		AssertOK().
+		AssertJSONCount("reactions", 1).
+		AssertJSONPath("reactions.0.emoji", "👍").
+		AssertJSONPath("reactions.0.count", 2)
+
+	// Second user switches reaction to 😂 -> replaces their 👍.
+	client.ActingAs(&second).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(message.ID)+"/reactions", map[string]any{
+			"emoji": "😂",
+		}).
+		AssertOK().
+		AssertJSONCount("reactions", 2).
+		AssertJSONPath("reactions.0.emoji", "👍").
+		AssertJSONPath("reactions.0.count", 1).
+		AssertJSONPath("reactions.1.emoji", "😂").
+		AssertJSONPath("reactions.1.count", 1)
+
+	// MessageIndex returns aggregated reactions.
+	client.ActingAs(&first).
+		GetJSON("/api/conversations/"+formatID(conversation.ID)+"/messages").
+		AssertOK().
+		AssertJSONCount("data.0.reactions", 2).
+		AssertJSONPath("data.0.reactions.0.emoji", "👍").
+		AssertJSONPath("data.0.reactions.1.emoji", "😂")
+
+	// Second user clicking 😂 again toggles it off.
+	client.ActingAs(&second).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(message.ID)+"/reactions", map[string]any{
+			"emoji": "😂",
+		}).
+		AssertOK().
+		AssertJSONCount("reactions", 1).
+		AssertJSONPath("reactions.0.emoji", "👍")
+
+	// First user deletes reaction explicitly.
+	client.ActingAs(&first).
+		DeleteJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(message.ID)+"/reactions").
+		AssertOK().
+		AssertJSONCount("reactions", 0)
+
+	// Duplicate DELETE is safe and does not broadcast again.
+	client.ActingAs(&first).
+		DeleteJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(message.ID)+"/reactions").
+		AssertOK().
+		AssertJSONCount("reactions", 0)
+
+	broadcasts.AssertBroadcastedTimes[events.MessageReactionsUpdated](5)
+	broadcasts.AssertBroadcasted(func(event events.MessageReactionsUpdated, b broadcasttest.Broadcast) bool {
+		return event.MessageID == message.ID &&
+			event.ConversationID == conversation.ID &&
+			len(b.Channels) == 1 &&
+			b.Channels[0] == broadcast.Private("conversations."+formatID(conversation.ID))
+	})
+}
+
+func TestMessageReactionsValidationAndAuthorization(t *testing.T) {
+	client := tests.New(t)
+	first := client.Create(factories.User)
+	second := client.Create(factories.User)
+	outside := client.Create(factories.User)
+	conversation := createConversationForTest(t, client, first, second)
+	otherConversation := createConversationForTest(t, client, first, outside)
+	message := createMessageForTest(t, client, conversation, first, "React target")
+	otherMessage := createMessageForTest(t, client, otherConversation, first, "Other chat")
+
+	// Unauthenticated requests are rejected.
+	client.PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(message.ID)+"/reactions", map[string]any{
+		"emoji": "👍",
+	}).AssertUnauthorized()
+	client.DeleteJSON("/api/conversations/" + formatID(conversation.ID) + "/messages/" + formatID(message.ID) + "/reactions").
+		AssertUnauthorized()
+
+	// Non-participant and cross-conversation targets return 404.
+	client.ActingAs(&outside).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(message.ID)+"/reactions", map[string]any{
+			"emoji": "👍",
+		}).
+		AssertStatus(http.StatusNotFound)
+	client.ActingAs(&first).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(otherMessage.ID)+"/reactions", map[string]any{
+			"emoji": "👍",
+		}).
+		AssertStatus(http.StatusNotFound)
+
+	// Empty or unsupported emoji fails validation.
+	client.ActingAs(&first).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(message.ID)+"/reactions", map[string]any{
+			"emoji": "   ",
+		}).
+		AssertStatus(http.StatusUnprocessableEntity).
+		AssertJSONPath("errors.emoji", []any{"The emoji field is required."})
+
+	client.ActingAs(&first).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(message.ID)+"/reactions", map[string]any{
+			"emoji": "invalid",
+		}).
+		AssertStatus(http.StatusUnprocessableEntity)
+
+	// Hidden (deleted-for-me) message cannot be reacted to by that user.
+	client.ActingAs(&second).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(message.ID)+"/deletions", nil).
+		AssertStatus(http.StatusNoContent)
+
+	client.ActingAs(&second).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(message.ID)+"/reactions", map[string]any{
+			"emoji": "👍",
+		}).
+		AssertStatus(http.StatusNotFound)
+
+	// Deleted-for-everyone message cannot be reacted to and clears existing reactions.
+	client.ActingAs(&first).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(message.ID)+"/reactions", map[string]any{
+			"emoji": "👍",
+		}).
+		AssertOK()
+
+	client.ActingAs(&first).
+		DeleteJSON("/api/conversations/" + formatID(conversation.ID) + "/messages/" + formatID(message.ID)).
+		AssertOK()
+
+	client.ActingAs(&first).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(message.ID)+"/reactions", map[string]any{
+			"emoji": "👍",
+		}).
+		AssertStatus(http.StatusUnprocessableEntity)
+
+	client.AssertDatabaseCount("message_reactions", 0)
+}
+
 func createConversationForTest(t *testing.T, client *laraveltest.Client, first, second models.User) models.Conversation {
 	conversation := models.Conversation{
 		ParticipantOneID: first.ID,

@@ -2,6 +2,7 @@ package conversations
 
 import (
 	"errors"
+	"sort"
 	"time"
 
 	"go.laravel.com/db"
@@ -32,13 +33,22 @@ type ParticipantResponse struct {
 	LastSeenAt *time.Time `json:"last_seen_at"`
 }
 
+type LastMessageResponse struct {
+	ID        int64      `json:"id"`
+	SenderID  int64      `json:"sender_id"`
+	Content   string     `json:"content"`
+	DeletedAt *time.Time `json:"deleted_at"`
+	CreatedAt time.Time  `json:"created_at"`
+}
+
 type ConversationResponse struct {
-	ID             int64               `json:"id"`
-	ParticipantOne ParticipantResponse `json:"participant_one"`
-	ParticipantTwo ParticipantResponse `json:"participant_two"`
-	UnreadCount    int64               `json:"unread_count"`
-	CreatedAt      time.Time           `json:"created_at"`
-	UpdatedAt      time.Time           `json:"updated_at"`
+	ID             int64                `json:"id"`
+	ParticipantOne ParticipantResponse  `json:"participant_one"`
+	ParticipantTwo ParticipantResponse  `json:"participant_two"`
+	UnreadCount    int64                `json:"unread_count"`
+	LastMessage    *LastMessageResponse `json:"last_message"`
+	CreatedAt      time.Time            `json:"created_at"`
+	UpdatedAt      time.Time            `json:"updated_at"`
 }
 
 func Index(r *web.Request) *web.Response {
@@ -72,12 +82,35 @@ func Index(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
+	lastMessages, err := actions.LastMessagesForUser(r, current.ID, conversationIDs)
+	if err != nil {
+		return web.Fail(err)
+	}
+
 	response := make([]ConversationResponse, 0, len(conversations))
 	for i := range conversations {
 		item := conversationResponseWithPresence(&conversations[i], presences)
 		item.UnreadCount = counts[conversations[i].ID]
+		if lastMessage, ok := lastMessages[conversations[i].ID]; ok {
+			item.LastMessage = lastMessageResponse(&lastMessage)
+		}
 		response = append(response, item)
 	}
+
+	sort.SliceStable(response, func(i, j int) bool {
+		ti := response[i].UpdatedAt
+		if response[i].LastMessage != nil {
+			ti = response[i].LastMessage.CreatedAt
+		}
+		tj := response[j].UpdatedAt
+		if response[j].LastMessage != nil {
+			tj = response[j].LastMessage.CreatedAt
+		}
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return response[i].ID > response[j].ID
+	})
 
 	return web.JSON(response)
 }
@@ -204,6 +237,23 @@ func conversationResponseWithPresence(conversation *models.Conversation, presenc
 		ParticipantTwo: participantResponseWithPresence(conversation.ParticipantTwo, presences),
 		CreatedAt:      conversation.CreatedAt,
 		UpdatedAt:      conversation.UpdatedAt,
+	}
+}
+
+func lastMessageResponse(message *models.Message) *LastMessageResponse {
+	if message == nil {
+		return nil
+	}
+	content := message.Content
+	if message.DeletedAt != nil {
+		content = ""
+	}
+	return &LastMessageResponse{
+		ID:        message.ID,
+		SenderID:  message.SenderID,
+		Content:   content,
+		DeletedAt: message.DeletedAt,
+		CreatedAt: message.CreatedAt,
 	}
 }
 

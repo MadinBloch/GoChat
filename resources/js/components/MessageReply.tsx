@@ -6,10 +6,17 @@ export interface ChatParticipant {
     last_seen_at: string | null;
 }
 
+export interface ReactionSummary {
+    emoji: string;
+    count: number;
+    user_ids: number[];
+}
+
 export interface ReplyMessagePreview {
     id: number;
     content: string;
     sender: ChatParticipant | null;
+    deleted_at?: string | null;
     created_at: string;
 }
 
@@ -19,9 +26,11 @@ export interface ChatMessage {
     sender: ChatParticipant;
     reply_to_message_id?: number | null;
     reply_to?: ReplyMessagePreview | null;
+    reactions?: ReactionSummary[];
     delivered_at: string | null;
     seen_at: string | null;
     edited_at?: string | null;
+    deleted_at?: string | null;
     created_at: string;
 }
 
@@ -39,8 +48,23 @@ export function replySenderLabel(
     return sender.name || 'Unknown user';
 }
 
-export function isMessageEdited(message: Pick<ChatMessage, 'edited_at'>): boolean {
+export function isMessageEdited(message: Pick<ChatMessage, 'edited_at' | 'deleted_at'>): boolean {
+    if (isMessageDeleted(message)) return false;
     return message.edited_at !== null && message.edited_at !== undefined && message.edited_at !== '';
+}
+
+export function isMessageDeleted(message: Pick<ChatMessage, 'deleted_at'>): boolean {
+    return message.deleted_at !== null && message.deleted_at !== undefined && message.deleted_at !== '';
+}
+
+export function myReactionForMessage(message: Pick<ChatMessage, 'reactions'>, currentUserId: number): string | null {
+    const reactions = message.reactions ?? [];
+    for (const reaction of reactions) {
+        if (reaction.user_ids.includes(currentUserId)) {
+            return reaction.emoji;
+        }
+    }
+    return null;
 }
 
 export function normalizeBroadcastMessage(incoming: BroadcastChatMessage): ChatMessage {
@@ -50,9 +74,11 @@ export function normalizeBroadcastMessage(incoming: BroadcastChatMessage): ChatM
         sender: incoming.sender,
         reply_to_message_id: incoming.reply_to_message_id ?? null,
         reply_to: incoming.reply_to ?? null,
+        reactions: incoming.reactions ?? [],
         delivered_at: incoming.delivered_at,
         seen_at: incoming.seen_at,
         edited_at: incoming.edited_at ?? null,
+        deleted_at: incoming.deleted_at ?? null,
         created_at: incoming.created_at,
     };
 }
@@ -64,8 +90,10 @@ export function applyUpdatedMessage(messages: ChatMessage[], updated: ChatMessag
                 ...message,
                 content: updated.content,
                 edited_at: updated.edited_at ?? null,
+                deleted_at: updated.deleted_at ?? message.deleted_at ?? null,
                 reply_to_message_id: updated.reply_to_message_id ?? message.reply_to_message_id ?? null,
                 reply_to: updated.reply_to !== undefined ? updated.reply_to : message.reply_to,
+                reactions: updated.reactions ?? message.reactions ?? [],
                 delivered_at: updated.delivered_at ?? message.delivered_at,
                 seen_at: updated.seen_at ?? message.seen_at,
             };
@@ -83,6 +111,58 @@ export function applyUpdatedMessage(messages: ChatMessage[], updated: ChatMessag
 
         return message;
     });
+}
+
+export function applyMessageReactions(
+    messages: ChatMessage[],
+    messageId: number,
+    reactions: ReactionSummary[],
+): ChatMessage[] {
+    return messages.map((message) => (message.id === messageId ? { ...message, reactions } : message));
+}
+
+export function applyDeletedForEveryoneMessage(messages: ChatMessage[], deletedMessage: ChatMessage): ChatMessage[] {
+    const deletedAt = deletedMessage.deleted_at ?? new Date().toISOString();
+
+    return messages.map((message) => {
+        if (message.id === deletedMessage.id) {
+            return {
+                ...message,
+                content: '',
+                edited_at: null,
+                deleted_at: deletedAt,
+                reply_to: null,
+                reactions: [],
+            };
+        }
+
+        if (message.reply_to && message.reply_to.id === deletedMessage.id) {
+            return {
+                ...message,
+                reply_to: {
+                    ...message.reply_to,
+                    content: '',
+                    deleted_at: deletedAt,
+                },
+            };
+        }
+
+        return message;
+    });
+}
+
+export function removeDeletedMessage(messages: ChatMessage[], deletedId: number): ChatMessage[] {
+    return messages
+        .filter((message) => message.id !== deletedId)
+        .map((message) => {
+            if (message.reply_to && message.reply_to.id === deletedId) {
+                return {
+                    ...message,
+                    reply_to: null,
+                };
+            }
+            return message;
+        });
 }
 
 export function buildMessagePayload(content: string, replyingTo: Pick<ChatMessage, 'id'> | null) {
@@ -105,6 +185,7 @@ export function MessageReplyQuote({ message, currentUserId, own, onJump }: Messa
 
     if (replyTarget) {
         const senderLabel = replySenderLabel(replyTarget.sender, currentUserId);
+        const targetDeleted = isMessageDeleted(replyTarget);
         return (
             <button
                 type="button"
@@ -122,8 +203,12 @@ export function MessageReplyQuote({ message, currentUserId, own, onJump }: Messa
                 <p className={`truncate text-[11px] font-semibold ${own ? 'text-blue-100' : 'text-blue-700'}`}>
                     {senderLabel}
                 </p>
-                <p className={`line-clamp-2 break-words text-xs ${own ? 'text-blue-50/95' : 'text-slate-600'}`}>
-                    {replyTarget.content || 'Original message unavailable'}
+                <p
+                    className={`line-clamp-2 break-words text-xs ${targetDeleted ? 'italic opacity-85' : ''} ${
+                        own ? 'text-blue-50/95' : 'text-slate-600'
+                    }`}
+                >
+                    {targetDeleted ? 'This message was deleted' : replyTarget.content || 'Original message unavailable'}
                 </p>
             </button>
         );

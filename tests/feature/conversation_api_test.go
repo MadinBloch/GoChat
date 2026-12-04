@@ -116,6 +116,48 @@ func TestConversationAPIsRejectUnauthenticatedRequests(t *testing.T) {
 	client.PostJSON("/api/conversations", map[string]any{"user_id": 999999}).AssertUnauthorized()
 }
 
+func TestConversationIndexIncludesLastMessageRespectingDeletions(t *testing.T) {
+	client := tests.New(t)
+	first := client.Create(factories.User)
+	second := client.Create(factories.User)
+	conversation := models.Conversation{ParticipantOneID: first.ID, ParticipantTwoID: second.ID}
+	if err := model.Create(client.Context(), &conversation); err != nil {
+		t.Fatal(err)
+	}
+
+	firstMsg := createMessageForTest(t, client, conversation, first, "First message")
+	secondMsg := createMessageForTest(t, client, conversation, second, "Latest message")
+
+	// Both users see secondMsg as last_message initially.
+	client.ActingAs(&first).
+		GetJSON("/api/conversations").
+		AssertOK().
+		AssertJSONPath("0.last_message.id", secondMsg.ID).
+		AssertJSONPath("0.last_message.content", "Latest message")
+
+	// First user deletes secondMsg for themselves -> falls back to firstMsg for first user only.
+	client.ActingAs(&first).
+		PostJSON("/api/conversations/"+formatID(conversation.ID)+"/messages/"+formatID(secondMsg.ID)+"/deletions", nil).
+		AssertStatus(http.StatusNoContent)
+
+	client.ActingAs(&first).
+		GetJSON("/api/conversations").
+		AssertOK().
+		AssertJSONPath("0.last_message.id", firstMsg.ID).
+		AssertJSONPath("0.last_message.content", "First message")
+
+	// Second user still sees secondMsg; deleting it for everyone scrubs last_message content.
+	client.ActingAs(&second).
+		DeleteJSON("/api/conversations/" + formatID(conversation.ID) + "/messages/" + formatID(secondMsg.ID)).
+		AssertOK()
+
+	client.ActingAs(&second).
+		GetJSON("/api/conversations").
+		AssertOK().
+		AssertJSONPath("0.last_message.id", secondMsg.ID).
+		AssertJSONPath("0.last_message.content", "")
+}
+
 func formatID(id int64) string {
 	return fmt.Sprintf("%d", id)
 }

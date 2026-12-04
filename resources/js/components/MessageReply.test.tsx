@@ -6,10 +6,15 @@ import {
     ChatParticipant,
     MessageReplyQuote,
     ReplyComposerBar,
+    applyDeletedForEveryoneMessage,
+    applyMessageReactions,
     applyUpdatedMessage,
     buildMessagePayload,
+    isMessageDeleted,
     isMessageEdited,
+    myReactionForMessage,
     normalizeBroadcastMessage,
+    removeDeletedMessage,
     replySenderLabel,
 } from './MessageReply';
 
@@ -125,6 +130,72 @@ describe('MessageReply helpers', () => {
         expect(next[0].edited_at).toBe('2026-12-04T12:05:00Z');
         expect(next[1].reply_to?.content).toBe('Edited content');
     });
+
+    it('removes deleted messages and clears reply_to preview safely on replies', () => {
+        const original = makeMessage({ id: 10, content: 'Initial', sender: alice });
+        const reply = makeMessage({
+            id: 11,
+            content: 'Replying to initial',
+            sender: bob,
+            reply_to_message_id: 10,
+            reply_to: {
+                id: 10,
+                content: 'Initial',
+                sender: alice,
+                created_at: original.created_at,
+            },
+        });
+
+        const afterDelete = removeDeletedMessage([original, reply], 10);
+        expect(afterDelete).toHaveLength(1);
+        expect(afterDelete[0].id).toBe(11);
+        expect(afterDelete[0].reply_to_message_id).toBe(10);
+        expect(afterDelete[0].reply_to).toBeNull();
+    });
+
+    it('marks deleted-for-everyone messages and updates reply previews', () => {
+        const original = makeMessage({
+            id: 10,
+            content: 'Original text',
+            sender: alice,
+            edited_at: '2026-12-04T12:02:00Z',
+        });
+        const reply = makeMessage({
+            id: 11,
+            content: 'Reply text',
+            sender: bob,
+            reply_to_message_id: 10,
+            reply_to: {
+                id: 10,
+                content: 'Original text',
+                sender: alice,
+                deleted_at: null,
+                created_at: original.created_at,
+            },
+        });
+
+        const afterEveryone = applyDeletedForEveryoneMessage([original, reply], {
+            ...original,
+            content: '',
+            deleted_at: '2026-12-04T12:10:00Z',
+        });
+
+        expect(afterEveryone).toHaveLength(2);
+        expect(isMessageDeleted(afterEveryone[0])).toBe(true);
+        expect(isMessageEdited(afterEveryone[0])).toBe(false);
+        expect(afterEveryone[0].content).toBe('');
+        expect(afterEveryone[1].reply_to?.content).toBe('');
+        expect(afterEveryone[1].reply_to?.deleted_at).toBe('2026-12-04T12:10:00Z');
+    });
+
+    it('updates message reactions and finds the current user reaction', () => {
+        const msg = makeMessage({ id: 10, content: 'Nice!', sender: alice, reactions: [] });
+        const updated = applyMessageReactions([msg], 10, [{ emoji: '🔥', count: 2, user_ids: [1, 2] }]);
+
+        expect(updated[0].reactions).toHaveLength(1);
+        expect(myReactionForMessage(updated[0], 1)).toBe('🔥');
+        expect(myReactionForMessage(updated[0], 99)).toBeNull();
+    });
 });
 
 describe('MessageReplyQuote', () => {
@@ -187,6 +258,26 @@ describe('MessageReplyQuote', () => {
         );
         expect(html).toContain('Original message unavailable');
         expect(html).not.toContain('<button');
+    });
+
+    it('renders deleted placeholder when reply_to was deleted for everyone', () => {
+        const replyToDeleted = makeMessage({
+            id: 25,
+            reply_to_message_id: 12,
+            reply_to: {
+                id: 12,
+                content: '',
+                sender: bob,
+                deleted_at: '2026-12-04T12:08:00Z',
+                created_at: '2026-12-04T11:42:00Z',
+            },
+        });
+
+        const html = renderToStaticMarkup(
+            <MessageReplyQuote message={replyToDeleted} currentUserId={1} own={true} onJump={vi.fn()} />,
+        );
+        expect(html).toContain('Bob');
+        expect(html).toContain('This message was deleted');
     });
 
     it('handles missing sender on reply_to safely without throwing', () => {

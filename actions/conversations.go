@@ -70,6 +70,161 @@ func UnreadCountForUser(ctx context.Context, conversationID, userID int64) (int6
 	return count, nil
 }
 
+func DecrementUnreadCountForUser(ctx context.Context, conversationID, userID int64) (int64, bool, error) {
+	now := date.Now(ctx)
+	affected, err := db.Table("conversation_unread_counts").
+		WhereEq("conversation_id", conversationID).
+		WhereEq("user_id", userID).
+		WhereGt("unread_count", 0).
+		Update(ctx, db.Values{
+			"unread_count": db.Raw("unread_count - 1"),
+			"updated_at":   now,
+		})
+	if err != nil {
+		return 0, false, err
+	}
+	if affected == 0 {
+		return 0, false, nil
+	}
+
+	unreadCount, err := UnreadCountForUser(ctx, conversationID, userID)
+	if err != nil {
+		return 0, false, err
+	}
+
+	return unreadCount, true, nil
+}
+
+type hiddenMessageRow struct {
+	MessageID int64 `db:"message_id"`
+}
+
+func HiddenMessageIDsForUser(ctx context.Context, userID int64, messageIDs []int64) (map[int64]bool, error) {
+	hidden := make(map[int64]bool)
+	if len(messageIDs) == 0 {
+		return hidden, nil
+	}
+
+	rows, err := db.Table("message_deletions").
+		Select("message_id").
+		WhereEq("user_id", userID).
+		WhereIn("message_id", messageIDs).
+		Get[hiddenMessageRow](ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	for i := range rows {
+		hidden[rows[i].MessageID] = true
+	}
+
+	return hidden, nil
+}
+
+func ReactionsForMessage(ctx context.Context, messageID int64) ([]events.ReactionSummary, error) {
+	byMessage, err := ReactionsForMessages(ctx, []int64{messageID})
+	if err != nil {
+		return nil, err
+	}
+	if list, ok := byMessage[messageID]; ok {
+		return list, nil
+	}
+	return []events.ReactionSummary{}, nil
+}
+
+func ReactionsForMessages(ctx context.Context, messageIDs []int64) (map[int64][]events.ReactionSummary, error) {
+	result := make(map[int64][]events.ReactionSummary, len(messageIDs))
+	if len(messageIDs) == 0 {
+		return result, nil
+	}
+
+	reactions, err := model.Query[models.MessageReaction]().
+		WhereIn("message_id", messageIDs).
+		OrderBy("created_at").
+		OrderBy("id").
+		Get(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	type emojiIndex map[string]int
+	indices := make(map[int64]emojiIndex)
+
+	for i := range reactions {
+		reaction := reactions[i]
+		byEmoji, ok := indices[reaction.MessageID]
+		if !ok {
+			byEmoji = make(emojiIndex)
+			indices[reaction.MessageID] = byEmoji
+		}
+
+		idx, exists := byEmoji[reaction.Emoji]
+		if !exists {
+			idx = len(result[reaction.MessageID])
+			byEmoji[reaction.Emoji] = idx
+			result[reaction.MessageID] = append(result[reaction.MessageID], events.ReactionSummary{
+				Emoji:   reaction.Emoji,
+				Count:   0,
+				UserIDs: []int64{},
+			})
+		}
+
+		summary := &result[reaction.MessageID][idx]
+		summary.Count++
+		summary.UserIDs = append(summary.UserIDs, reaction.UserID)
+	}
+
+	return result, nil
+}
+
+type latestMessageIDRow struct {
+	ConversationID int64 `db:"conversation_id"`
+	LatestID       int64 `db:"latest_id"`
+}
+
+func LastMessagesForUser(ctx context.Context, userID int64, conversationIDs []int64) (map[int64]models.Message, error) {
+	result := make(map[int64]models.Message, len(conversationIDs))
+	if len(conversationIDs) == 0 {
+		return result, nil
+	}
+
+	hiddenForUser := db.Table("message_deletions").
+		Select("message_id").
+		WhereEq("user_id", userID)
+
+	latestRows, err := db.Table("messages").
+		Select("conversation_id").
+		SelectRaw("max(id) as latest_id").
+		WhereIn("conversation_id", conversationIDs).
+		WhereNotIn("id", hiddenForUser).
+		GroupBy("conversation_id").
+		Get[latestMessageIDRow](ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(latestRows) == 0 {
+		return result, nil
+	}
+
+	latestIDs := make([]int64, len(latestRows))
+	for i := range latestRows {
+		latestIDs[i] = latestRows[i].LatestID
+	}
+
+	messages, err := model.Query[models.Message]().
+		WhereIn("id", latestIDs).
+		Get(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	for i := range messages {
+		result[messages[i].ConversationID] = messages[i]
+	}
+
+	return result, nil
+}
+
 func MarkConversationAsRead(ctx context.Context, conversationID, userID int64) error {
 	return db.Transaction(ctx, func(ctx context.Context) error {
 		now := date.Now(ctx)
@@ -100,6 +255,7 @@ func MarkConversationAsRead(ctx context.Context, conversationID, userID int64) e
 			WhereEq("conversation_id", conversationID).
 			WhereNe("sender_id", userID).
 			WhereNull("seen_at").
+			WhereNull("deleted_at").
 			OrderBy("id").
 			LockForUpdate().
 			Pluck[int64](ctx, "id")
@@ -140,6 +296,7 @@ func MarkConversationAsDelivered(ctx context.Context, conversationID, userID int
 			WhereEq("conversation_id", conversationID).
 			WhereNe("sender_id", userID).
 			WhereNull("delivered_at").
+			WhereNull("deleted_at").
 			OrderBy("id").
 			LockForUpdate().
 			Pluck[int64](ctx, "id")
@@ -193,6 +350,7 @@ func MarkAllConversationsAsDelivered(ctx context.Context, userID int64) (int64, 
 			WhereIn("conversation_id", userConversations).
 			WhereNe("sender_id", userID).
 			WhereNull("delivered_at").
+			WhereNull("deleted_at").
 			OrderBy("id").
 			LockForUpdate().
 			Get[undeliveredMessageRow](ctx)
