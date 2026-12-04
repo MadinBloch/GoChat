@@ -11,4 +11,5 @@ var All = []db.Migration{
 	{Name: "2026_12_04_000000_create_conversation_unread_counts_table", Run: createConversationUnreadCountsTable},
 	{Name: "2026_12_04_000001_add_receipts_to_messages_table", Run: addReceiptsToMessagesTable},
 	{Name: "2026_12_04_000002_add_presence_to_users_and_user_presences_table", Run: addPresenceToUsersAndUserPresencesTable},
+	{Name: "2026_12_04_000003_add_reply_to_message_id_to_messages_table", Run: addReplyToMessageIDToMessagesTable},
 }

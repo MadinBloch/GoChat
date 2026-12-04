@@ -7,15 +7,24 @@ import (
 	"go.laravel.com/broadcast"
 )
 
+type ReplyMessage struct {
+	ID        int64     `json:"id"`
+	Content   string    `json:"content"`
+	Sender    Sender    `json:"sender"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
 type MessageCreated struct {
-	ID             int64      `json:"id"`
-	ConversationID int64      `json:"conversation_id"`
-	Content        string     `json:"content"`
-	Sender         Sender     `json:"sender"`
-	DeliveredAt    *time.Time `json:"delivered_at"`
-	SeenAt         *time.Time `json:"seen_at"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	ID               int64         `json:"id"`
+	ConversationID   int64         `json:"conversation_id"`
+	Content          string        `json:"content"`
+	Sender           Sender        `json:"sender"`
+	ReplyToMessageID *int64        `json:"reply_to_message_id"`
+	ReplyTo          *ReplyMessage `json:"reply_to"`
+	DeliveredAt      *time.Time    `json:"delivered_at"`
+	SeenAt           *time.Time    `json:"seen_at"`
+	CreatedAt        time.Time     `json:"created_at"`
+	UpdatedAt        time.Time     `json:"updated_at"`
 }
 
 type Sender struct {

@@ -1,18 +1,23 @@
 import { useConnectionStatus, useEcho, useEchoPresence, useSocketId } from '@laravel/echo-react';
 import { router } from '@inertiajs/react';
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import {
+    BroadcastChatMessage,
+    ChatMessage,
+    ChatParticipant,
+    MessageReplyQuote,
+    ReplyComposerBar,
+    buildMessagePayload,
+    normalizeBroadcastMessage,
+} from '@/components/MessageReply';
 
 interface Props {
     user: { id: number; name: string; email: string };
 }
 
-interface Participant {
-    id: number;
-    name: string;
-    email: string;
-    is_online: boolean;
-    last_seen_at: string | null;
-}
+type Participant = ChatParticipant;
+type Message = ChatMessage;
+type BroadcastMessage = BroadcastChatMessage;
 
 interface Conversation {
     id: number;
@@ -22,30 +27,10 @@ interface Conversation {
     updated_at: string;
 }
 
-interface Message {
-    id: number;
-    content: string;
-    sender: Participant;
-    delivered_at: string | null;
-    seen_at: string | null;
-    created_at: string;
-}
-
 interface MessagePage {
     data: Message[];
     per_page: number;
     total: number;
-}
-
-interface BroadcastMessage {
-    id: number;
-    conversation_id: number;
-    content: string;
-    sender: Participant;
-    delivered_at: string | null;
-    seen_at: string | null;
-    created_at: string;
-    updated_at: string;
 }
 
 interface BroadcastUnreadCount {
@@ -273,8 +258,16 @@ function ConversationPanel({
     const [draft, setDraft] = useState('');
     const [sending, setSending] = useState(false);
     const [typingName, setTypingName] = useState<string | null>(null);
+    const [replyingTo, setReplyingTo] = useState<Message | null>(null);
+    const [selectedMessageId, setSelectedMessageId] = useState<number | null>(null);
+    const [highlightedMessageId, setHighlightedMessageId] = useState<number | null>(null);
+    const [unavailableNotice, setUnavailableNotice] = useState<string | null>(null);
 
     const endRef = useRef<HTMLDivElement>(null);
+    const inputRef = useRef<HTMLInputElement>(null);
+    const messageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+    const highlightTimerRef = useRef<number | null>(null);
+    const unavailableTimerRef = useRef<number | null>(null);
     const messagesRef = useRef<Message[]>([]);
     const socketIdRef = useRef<string | undefined>(socketId);
     const isTypingRef = useRef(false);
@@ -363,17 +356,7 @@ function ConversationPanel({
             setMessages((current) =>
                 current.some((message) => message.id === incoming.id)
                     ? current
-                    : [
-                          ...current,
-                          {
-                              id: incoming.id,
-                              content: incoming.content,
-                              sender: incoming.sender,
-                              delivered_at: incoming.delivered_at,
-                              seen_at: incoming.seen_at,
-                              created_at: incoming.created_at,
-                          },
-                      ],
+                    : [...current, normalizeBroadcastMessage(incoming)],
             );
         },
         [conversation.id, user.id],
@@ -480,6 +463,14 @@ function ConversationPanel({
                 window.clearTimeout(receiverTypingTimerRef.current);
                 receiverTypingTimerRef.current = null;
             }
+            if (highlightTimerRef.current !== null) {
+                window.clearTimeout(highlightTimerRef.current);
+                highlightTimerRef.current = null;
+            }
+            if (unavailableTimerRef.current !== null) {
+                window.clearTimeout(unavailableTimerRef.current);
+                unavailableTimerRef.current = null;
+            }
             stopTyping(true);
         };
     }, [stopTyping]);
@@ -512,6 +503,42 @@ function ConversationPanel({
         }
     }
 
+    function startReply(message: Message) {
+        setReplyingTo(message);
+        setSelectedMessageId(null);
+        inputRef.current?.focus();
+    }
+
+    function toggleSelectedMessage(messageId: number) {
+        setSelectedMessageId((current) => (current === messageId ? null : messageId));
+    }
+
+    function scrollToMessage(messageId: number) {
+        const target = messageRefs.current.get(messageId);
+        if (!target) {
+            setUnavailableNotice('Original message is unavailable.');
+            if (unavailableTimerRef.current !== null) {
+                window.clearTimeout(unavailableTimerRef.current);
+            }
+            unavailableTimerRef.current = window.setTimeout(() => {
+                unavailableTimerRef.current = null;
+                setUnavailableNotice(null);
+            }, 3000);
+            return;
+        }
+
+        setUnavailableNotice(null);
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        setHighlightedMessageId(messageId);
+        if (highlightTimerRef.current !== null) {
+            window.clearTimeout(highlightTimerRef.current);
+        }
+        highlightTimerRef.current = window.setTimeout(() => {
+            highlightTimerRef.current = null;
+            setHighlightedMessageId(null);
+        }, 1600);
+    }
+
     async function sendMessage(event: FormEvent) {
         event.preventDefault();
         if (!draft.trim() || sending) return;
@@ -519,6 +546,8 @@ function ConversationPanel({
         stopTyping();
         setSending(true);
         try {
+            const payload = buildMessagePayload(draft, replyingTo);
+
             const response = await fetch(`/api/conversations/${conversation.id}/messages`, {
                 method: 'POST',
                 credentials: 'same-origin',
@@ -528,7 +557,7 @@ function ConversationPanel({
                     'X-XSRF-TOKEN': getXsrfToken(),
                     ...(socketId ? { 'X-Socket-ID': socketId } : {}),
                 },
-                body: JSON.stringify({ content: draft }),
+                body: JSON.stringify(payload),
             });
             if (!response.ok) throw new Error('Unable to send message');
             const message = (await response.json()) as Message;
@@ -536,6 +565,10 @@ function ConversationPanel({
                 current.some((existing) => existing.id === message.id) ? current : [...current, message],
             );
             setDraft('');
+            setReplyingTo(null);
+            setSelectedMessageId(null);
+        } catch {
+            // Preserve draft and reply target so the user can retry.
         } finally {
             setSending(false);
         }
@@ -595,16 +628,60 @@ function ConversationPanel({
                         {messages.map((message) => {
                             const own = message.sender.id === user.id;
                             const showSeenTime = own && message.id === lastSeenOwnMessageId && message.seen_at !== null;
+                            const isHighlighted = highlightedMessageId === message.id;
+                            const isSelected = selectedMessageId === message.id;
                             return (
-                                <div key={message.id} className={`flex flex-col ${own ? 'items-end' : 'items-start'}`}>
+                                <div
+                                    key={message.id}
+                                    ref={(node) => {
+                                        if (node) {
+                                            messageRefs.current.set(message.id, node);
+                                        } else {
+                                            messageRefs.current.delete(message.id);
+                                        }
+                                    }}
+                                    className={`group flex flex-col ${own ? 'items-end' : 'items-start'}`}
+                                >
                                     <div
-                                        className={`max-w-[82%] rounded-lg px-3 py-2 shadow-sm sm:max-w-[70%] ${own ? 'rounded-tr-none bg-[#d9fdd3]' : 'rounded-tl-none bg-white'}`}
+                                        className={`flex max-w-[88%] items-center gap-1.5 sm:max-w-[75%] ${own ? 'flex-row-reverse' : 'flex-row'}`}
                                     >
-                                        <p className="whitespace-pre-wrap break-words text-sm">{message.content}</p>
-                                        <div className="mt-1 flex items-center justify-end gap-1 text-[10px] text-slate-500">
-                                            <span>{timestamp(message.created_at)}</span>
-                                            {own && <ReceiptStatus message={message} />}
+                                        <div
+                                            onClick={() => toggleSelectedMessage(message.id)}
+                                            className={`min-w-0 cursor-pointer rounded-lg px-3 py-2 shadow-sm transition duration-300 ${own ? 'rounded-tr-none bg-[#d9fdd3]' : 'rounded-tl-none bg-white'} ${isHighlighted ? 'ring-2 ring-emerald-500 ring-offset-2 ring-offset-[#efeae2]' : isSelected ? 'ring-1 ring-emerald-500/70' : ''}`}
+                                        >
+                                            <MessageReplyQuote
+                                                message={message}
+                                                currentUserId={user.id}
+                                                own={own}
+                                                onJump={scrollToMessage}
+                                            />
+                                            <p className="whitespace-pre-wrap break-words text-sm">{message.content}</p>
+                                            <div className="mt-1 flex items-center justify-end gap-1 text-[10px] text-slate-500">
+                                                <span>{timestamp(message.created_at)}</span>
+                                                {own && <ReceiptStatus message={message} />}
+                                            </div>
                                         </div>
+                                        <button
+                                            type="button"
+                                            onClick={() => startReply(message)}
+                                            aria-label="Reply to message"
+                                            title="Reply"
+                                            className={`flex size-7 shrink-0 items-center justify-center rounded-full bg-white/90 text-slate-500 shadow-sm transition hover:bg-white hover:text-emerald-700 focus:opacity-100 ${
+                                                isSelected
+                                                    ? 'opacity-100'
+                                                    : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+                                            }`}
+                                        >
+                                            <svg viewBox="0 0 20 20" fill="none" className="size-4" aria-hidden="true">
+                                                <path
+                                                    d="M8.5 5.5L4 10L8.5 14.5M4.5 10H12C14.7614 10 17 12.2386 17 15V15.5"
+                                                    stroke="currentColor"
+                                                    strokeWidth="1.6"
+                                                    strokeLinecap="round"
+                                                    strokeLinejoin="round"
+                                                />
+                                            </svg>
+                                        </button>
                                     </div>
                                     {showSeenTime && message.seen_at && (
                                         <span className="mt-0.5 px-1 text-[11px] font-medium text-sky-600">
@@ -631,21 +708,45 @@ function ConversationPanel({
                 )}
             </div>
 
-            <form onSubmit={sendMessage} className="flex shrink-0 gap-2 border-t border-slate-200 bg-white p-3">
-                <input
-                    value={draft}
-                    onChange={(event) => handleDraftChange(event.target.value)}
-                    placeholder="Type a message"
-                    className="h-11 min-w-0 flex-1 rounded-full border border-slate-200 bg-slate-50 px-4 text-sm outline-none focus:border-emerald-500"
-                />
-                <button
-                    type="submit"
-                    disabled={sending || !draft.trim()}
-                    className="h-11 rounded-full bg-emerald-600 px-5 text-sm font-semibold text-white disabled:opacity-50"
-                >
-                    Send
-                </button>
-            </form>
+            <div className="shrink-0 border-t border-slate-200 bg-white">
+                {unavailableNotice && (
+                    <div
+                        role="status"
+                        className="border-b border-amber-200 bg-amber-50 px-3 py-1.5 text-xs text-amber-800"
+                    >
+                        {unavailableNotice}
+                    </div>
+                )}
+                {replyingTo && (
+                    <ReplyComposerBar
+                        replyingTo={replyingTo}
+                        currentUserId={user.id}
+                        onCancel={() => setReplyingTo(null)}
+                    />
+                )}
+                <form onSubmit={sendMessage} className="flex gap-2 p-3">
+                    <input
+                        ref={inputRef}
+                        value={draft}
+                        onChange={(event) => handleDraftChange(event.target.value)}
+                        onKeyDown={(event) => {
+                            if (event.key === 'Escape') {
+                                if (replyingTo) setReplyingTo(null);
+                                if (selectedMessageId !== null) setSelectedMessageId(null);
+                            }
+                        }}
+                        placeholder={replyingTo ? 'Type a reply' : 'Type a message'}
+                        className="h-11 min-w-0 flex-1 rounded-full border border-slate-200 bg-slate-50 px-4 text-sm outline-none focus:border-emerald-500"
+                    />
+                    <button
+                        type="submit"
+                        disabled={sending || !draft.trim()}
+                        className="h-11 rounded-full bg-emerald-600 px-5 text-sm font-semibold text-white disabled:opacity-50"
+                    >
+                        Send
+                    </button>
+                </form>
+            </div>
         </>
     );
 }

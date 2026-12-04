@@ -12,17 +12,19 @@ import (
 )
 
 type Message struct {
-	ID             int64      `json:"id"`
-	ConversationID int64      `json:"conversation_id"`
-	SenderID       int64      `json:"sender_id"`
-	Content        string     `json:"content"`
-	DeliveredAt    *time.Time `json:"delivered_at"`
-	SeenAt         *time.Time `json:"seen_at"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	ID               int64      `json:"id"`
+	ConversationID   int64      `json:"conversation_id"`
+	SenderID         int64      `json:"sender_id"`
+	ReplyToMessageID *int64     `json:"reply_to_message_id"`
+	Content          string     `json:"content"`
+	DeliveredAt      *time.Time `json:"delivered_at"`
+	SeenAt           *time.Time `json:"seen_at"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
 
 	Conversation *Conversation `json:"conversation,omitzero" model:"belongs_to"`
 	Sender       *User         `json:"sender,omitzero" model:"belongs_to,foreign_key=sender_id"`
+	ReplyTo      *Message      `json:"reply_to,omitzero" model:"belongs_to,foreign_key=reply_to_message_id"`
 }
 
 func (m *Message) Creating(ctx context.Context) error {
@@ -61,6 +63,16 @@ func (m *Message) Updating(ctx context.Context, values db.Values) error {
 	if senderID, ok := values["sender_id"].(int64); ok {
 		m.SenderID = senderID
 	}
+	if rawReplyToID, exists := values["reply_to_message_id"]; exists {
+		switch v := rawReplyToID.(type) {
+		case nil:
+			m.ReplyToMessageID = nil
+		case *int64:
+			m.ReplyToMessageID = v
+		case int64:
+			m.ReplyToMessageID = &v
+		}
+	}
 
 	_, err := m.validate(ctx)
 	return err
@@ -84,6 +96,23 @@ func (m *Message) validate(ctx context.Context) (Conversation, error) {
 	}
 	if m.SenderID != conversation.ParticipantOneID && m.SenderID != conversation.ParticipantTwoID {
 		return Conversation{}, fmt.Errorf("message sender must belong to the conversation")
+	}
+
+	if m.ReplyToMessageID != nil {
+		if *m.ReplyToMessageID <= 0 {
+			return Conversation{}, fmt.Errorf("reply target message is invalid")
+		}
+		if m.ID != 0 && *m.ReplyToMessageID == m.ID {
+			return Conversation{}, fmt.Errorf("a message cannot reply to itself")
+		}
+
+		parent, err := model.Find[Message](ctx, *m.ReplyToMessageID)
+		if err != nil {
+			return Conversation{}, fmt.Errorf("reply target message is invalid: %w", err)
+		}
+		if parent.ConversationID != m.ConversationID {
+			return Conversation{}, fmt.Errorf("reply target message must belong to the same conversation")
+		}
 	}
 
 	return conversation, nil

@@ -20,23 +20,35 @@ import (
 )
 
 type NewMessage struct {
-	Content string `json:"content"`
+	Content          string `json:"content"`
+	ReplyToMessageID *int64 `json:"reply_to_message_id"`
+	conversationID   int64
 }
 
 func (f *NewMessage) Rules() validation.Rules {
 	return validation.For(f,
 		rule.Field(&f.Content, rule.Required, rule.Max(10000)),
+		rule.Field(&f.ReplyToMessageID, model.Exists[models.Message]().Where("conversation_id", f.conversationID)),
 	)
 }
 
+type ReplyMessageResponse struct {
+	ID        int64               `json:"id"`
+	Content   string              `json:"content"`
+	Sender    ParticipantResponse `json:"sender"`
+	CreatedAt time.Time           `json:"created_at"`
+}
+
 type MessageResponse struct {
-	ID          int64               `json:"id"`
-	Content     string              `json:"content"`
-	Sender      ParticipantResponse `json:"sender"`
-	DeliveredAt *time.Time          `json:"delivered_at"`
-	SeenAt      *time.Time          `json:"seen_at"`
-	CreatedAt   time.Time           `json:"created_at"`
-	UpdatedAt   time.Time           `json:"updated_at"`
+	ID               int64                 `json:"id"`
+	Content          string                `json:"content"`
+	Sender           ParticipantResponse   `json:"sender"`
+	ReplyToMessageID *int64                `json:"reply_to_message_id"`
+	ReplyTo          *ReplyMessageResponse `json:"reply_to"`
+	DeliveredAt      *time.Time            `json:"delivered_at"`
+	SeenAt           *time.Time            `json:"seen_at"`
+	CreatedAt        time.Time             `json:"created_at"`
+	UpdatedAt        time.Time             `json:"updated_at"`
 }
 
 func MessageStore(r *web.Request) *web.Response {
@@ -45,8 +57,8 @@ func MessageStore(r *web.Request) *web.Response {
 		return failure
 	}
 
-	form, err := r.Validate[NewMessage]()
-	if err != nil {
+	form := NewMessage{conversationID: conversation.ID}
+	if err := r.ValidateInto(&form); err != nil {
 		return web.Fail(err)
 	}
 
@@ -54,22 +66,24 @@ func MessageStore(r *web.Request) *web.Response {
 	recipientID := conversation.OtherParticipantID(current.ID)
 
 	var message models.Message
-	err = db.Transaction(r, func(ctx context.Context) error {
+	err := db.Transaction(r, func(ctx context.Context) error {
 		message = models.Message{
-			ConversationID: conversation.ID,
-			SenderID:       current.ID,
-			Content:        strings.TrimSpace(form.Content),
+			ConversationID:   conversation.ID,
+			SenderID:         current.ID,
+			ReplyToMessageID: form.ReplyToMessageID,
+			Content:          strings.TrimSpace(form.Content),
 		}
 		if err := model.Create(ctx, &message); err != nil {
 			return err
 		}
 
-		message, err = model.Query[models.Message]().
-			With("sender").
+		loaded, err := model.Query[models.Message]().
+			With("sender", "reply_to", "reply_to.sender").
 			Find(ctx, message.ID)
 		if err != nil {
 			return err
 		}
+		message = loaded
 
 		unreadCount, err := actions.UnreadCountForUser(ctx, conversation.ID, recipientID)
 		if err != nil {
@@ -77,18 +91,16 @@ func MessageStore(r *web.Request) *web.Response {
 		}
 
 		if err := event.Dispatch(broadcast.ToOthers(ctx), events.MessageCreated{
-			ID:             message.ID,
-			ConversationID: message.ConversationID,
-			Content:        message.Content,
-			Sender: events.Sender{
-				ID:    message.Sender.ID,
-				Name:  message.Sender.Name,
-				Email: message.Sender.Email,
-			},
-			DeliveredAt: message.DeliveredAt,
-			SeenAt:      message.SeenAt,
-			CreatedAt:   message.CreatedAt,
-			UpdatedAt:   message.UpdatedAt,
+			ID:               message.ID,
+			ConversationID:   message.ConversationID,
+			Content:          message.Content,
+			Sender:           eventSender(message.Sender),
+			ReplyToMessageID: message.ReplyToMessageID,
+			ReplyTo:          eventReplyMessage(message.ReplyTo),
+			DeliveredAt:      message.DeliveredAt,
+			SeenAt:           message.SeenAt,
+			CreatedAt:        message.CreatedAt,
+			UpdatedAt:        message.UpdatedAt,
 		}); err != nil {
 			return err
 		}
@@ -114,7 +126,7 @@ func MessageIndex(r *web.Request) *web.Response {
 
 	messages, err := model.Query[models.Message]().
 		WhereEq("conversation_id", conversation.ID).
-		With("sender").
+		With("sender", "reply_to", "reply_to.sender").
 		OrderBy("created_at").
 		OrderBy("id").
 		Paginate(r, r.Page(20))
@@ -147,13 +159,48 @@ func participantConversation(r *web.Request) (models.Conversation, *web.Response
 }
 
 func messageResponse(message *models.Message) MessageResponse {
+	var replyTo *ReplyMessageResponse
+	if message.ReplyTo != nil {
+		replyTo = &ReplyMessageResponse{
+			ID:        message.ReplyTo.ID,
+			Content:   message.ReplyTo.Content,
+			Sender:    participantResponse(message.ReplyTo.Sender),
+			CreatedAt: message.ReplyTo.CreatedAt,
+		}
+	}
+
 	return MessageResponse{
-		ID:          message.ID,
-		Content:     message.Content,
-		Sender:      participantResponse(message.Sender),
-		DeliveredAt: message.DeliveredAt,
-		SeenAt:      message.SeenAt,
-		CreatedAt:   message.CreatedAt,
-		UpdatedAt:   message.UpdatedAt,
+		ID:               message.ID,
+		Content:          message.Content,
+		Sender:           participantResponse(message.Sender),
+		ReplyToMessageID: message.ReplyToMessageID,
+		ReplyTo:          replyTo,
+		DeliveredAt:      message.DeliveredAt,
+		SeenAt:           message.SeenAt,
+		CreatedAt:        message.CreatedAt,
+		UpdatedAt:        message.UpdatedAt,
+	}
+}
+
+func eventSender(user *models.User) events.Sender {
+	if user == nil {
+		return events.Sender{}
+	}
+	return events.Sender{
+		ID:    user.ID,
+		Name:  user.Name,
+		Email: user.Email,
+	}
+}
+
+func eventReplyMessage(message *models.Message) *events.ReplyMessage {
+	if message == nil {
+		return nil
+	}
+	return &events.ReplyMessage{
+		ID:        message.ID,
+		Content:   message.Content,
+		Sender:    eventSender(message.Sender),
+		CreatedAt: message.CreatedAt,
 	}
 }
