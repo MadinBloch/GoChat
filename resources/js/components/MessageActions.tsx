@@ -12,6 +12,8 @@ interface MessageActionsMenuProps {
     onEdit?: () => void;
     onDeleteForMe: () => void;
     onDeleteForEveryone?: () => void;
+    saved?: boolean;
+    onToggleSave?: () => void;
 }
 
 export function MessageActionsMenu({
@@ -26,6 +28,8 @@ export function MessageActionsMenu({
     onEdit,
     onDeleteForMe,
     onDeleteForEveryone,
+    saved = false,
+    onToggleSave,
 }: MessageActionsMenuProps) {
     const containerRef = useRef<HTMLDivElement>(null);
 
@@ -153,6 +157,29 @@ export function MessageActionsMenu({
                                 />
                             </svg>
                             <span>Edit</span>
+                        </button>
+                    )}
+
+                    {!deleted && onToggleSave && (
+                        <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                                onClose();
+                                onToggleSave();
+                            }}
+                            className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-xs font-medium text-slate-700 transition-colors hover:bg-blue-50 hover:text-blue-700"
+                        >
+                            <svg viewBox="0 0 20 20" fill="none" className="size-4 shrink-0" aria-hidden="true">
+                                <path
+                                    d="M5.5 3.75h9a1 1 0 0 1 1 1v12l-5.5-3.25L4.5 16.75v-12a1 1 0 0 1 1-1Z"
+                                    stroke="currentColor"
+                                    strokeWidth="1.5"
+                                    strokeLinejoin="round"
+                                    fill={saved ? 'currentColor' : 'none'}
+                                />
+                            </svg>
+                            <span>{saved ? 'Unsave' : 'Save'}</span>
                         </button>
                     )}
 
